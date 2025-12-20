@@ -1,0 +1,3687 @@
+==================================================
+PROJECT STRUCTURE
+==================================================
+DigiCard/
+├─ canva-blue-modern-business-card-PSng3mW2xTM.jpg
+├─ docker-compose.yml
+├─ google Oauth client details.txt
+├─ requirements.txt
+├─ backend/
+│  ├─ database.py
+│  ├─ google_utils.py
+│  ├─ main.py
+│  ├─ __init__.py
+├─ certs/
+│  ├─ localhost+1-key.pem
+│  ├─ localhost+1.pem
+├─ frontend/
+│  ├─ app.js
+│  ├─ index.html
+│  ├─ style.css
+├─ services/
+│  ├─ ocr/
+│  │  ├─ commented Dockerfile
+│  │  ├─ Dockerfile
+│  │  ├─ main.py
+│  │  ├─ requirements.txt
+
+
+==================================================
+FILE CONTENTS
+==================================================
+
+START OF FILE: canva-blue-modern-business-card-PSng3mW2xTM.jpg
+[Binary or Non-text file excluded]
+END OF FILE: canva-blue-modern-business-card-PSng3mW2xTM.jpg
+
+
+START OF FILE: docker-compose.yml
+--------------------
+version: '3.8'
+
+services:
+  # 1. Database
+  db:
+    image: postgres:15
+    container_name: scanner_db
+    restart: always
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: securepassword
+      POSTGRES_DB: scanner_prod
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  # 2. OCR Service (PaddleOCR-VL)
+  ocr_service:
+    build: ./services/ocr
+    container_name: scanner_ocr
+    restart: always
+    ports:
+      - "8001:8001"
+    # REMOVED MEMORY LIMITS - Critical for VL models
+    environment:
+      - OMP_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+
+volumes:
+  postgres_data:
+  # Removed ollama_data volume
+--------------------
+END OF FILE: docker-compose.yml
+
+
+START OF FILE: google Oauth client details.txt
+--------------------
+ClientID - 437287797812-nd6mj2jsenlj5bar5nnooqitu13evvd0.apps.googleusercontent.com
+ClientName - Web client
+ClientSecret - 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
+--------------------
+END OF FILE: google Oauth client details.txt
+
+
+START OF FILE: requirements.txt
+--------------------
+fastapi
+uvicorn
+python-multipart
+# Core dependencies
+# paddlepaddle==2.6.1
+# paddleocr==2.7.3
+numpy<2.0.0
+opencv-python-headless
+Pillow
+# AI Provider
+litellm
+google-generativeai
+# Google Integration
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+google-api-python-client
+requests
+--------------------
+END OF FILE: requirements.txt
+
+
+START OF FILE: backend\database.py
+--------------------
+from typing import Optional
+from sqlmodel import Field, SQLModel, create_engine, Session, select
+from passlib.context import CryptContext
+
+# ==============================================================================
+# 1. Database Setup
+# ==============================================================================
+DATABASE_URL = "postgresql://admin:securepassword@localhost:5432/scanner_prod"
+engine = create_engine(DATABASE_URL)
+
+# ==============================================================================
+# 2. Password Hashing
+# ==============================================================================
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# ==============================================================================
+# 3. Database Models
+# ==============================================================================
+
+class User(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    email: str = Field(index=True, unique=True)
+    password_hash: str
+    current_session_id: Optional[str] = Field(default=None) 
+    
+    # --- GOOGLE INTEGRATION FIELDS ---
+    google_connected: bool = Field(default=False)
+    google_spreadsheet_id: Optional[str] = Field(default=None)
+    # Tokens (In prod, these should be encrypted at rest)
+    google_access_token: Optional[str] = Field(default=None)
+    google_refresh_token: Optional[str] = Field(default=None)
+    google_token_uri: Optional[str] = Field(default="https://oauth2.googleapis.com/token")
+    google_client_id: Optional[str] = Field(default=None) 
+    google_client_secret: Optional[str] = Field(default=None)
+    email_feature_enabled: bool = Field(default=False)
+
+# ==============================================================================
+# 4. Utilities
+# ==============================================================================
+
+def create_db_and_tables():
+    SQLModel.metadata.create_all(engine)
+
+def get_session():
+    with Session(engine) as session:
+        yield session
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+--------------------
+END OF FILE: backend\database.py
+
+
+START OF FILE: backend\google_utils.py
+--------------------
+import os
+import io
+import json
+import base64
+from typing import Optional, List, Callable, Dict, Any
+from email.mime.text import MIMEText
+
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
+from fastapi import HTTPException
+from sqlmodel import Session
+
+from backend.database import User
+
+# ==========================================
+# CONFIGURATION & CONSTANTS
+# ==========================================
+
+SCOPES = [
+    'https://www.googleapis.com/auth/drive',
+    'https://www.googleapis.com/auth/gmail.modify'
+]
+
+INTERNAL_FOLDER_NAME = ".Digital_Business_Card_Scanner_Internal_Data"
+BULK_IMAGES_FOLDER = "DigiCard_Bulk_Temp_Images"
+SHEET_FILENAME = "DigiCard_Contacts"
+TEMPLATE_SHEET_NAME = "Email_Templates"
+STAGING_SHEET_NAME = "Not_Submitted_Bulk"
+QUEUE_SHEET_NAME = "Bulk_Submitted"
+
+# HEADERS CONFIG
+# Current Version (10 Cols)
+HEADERS_V2 = [
+    "Contact Name", "Business Name", "Contact Numbers", "Job Title", 
+    "Emails", "Websites", "Address", "Import Source", "Business Category", "AI Notes"
+]
+
+# ==========================================
+# ERROR HANDLING (USER FRIENDLY)
+# ==========================================
+
+def handle_google_api_error(e: HttpError, context: str = "operation"):
+    try:
+        error_details = json.loads(e.content.decode())
+        error_msg = error_details.get('error', {}).get('message', str(e))
+        error_reason = error_details.get('error', {}).get('errors', [{}])[0].get('reason', '')
+    except:
+        error_msg = str(e)
+        error_reason = ""
+
+    print(f"⚠️ Google API Error ({context}): {e.resp.status} - {error_msg}")
+
+    if e.resp.status == 401 or "invalid_grant" in error_msg:
+        raise HTTPException(
+            status_code=401, 
+            detail="Your Google session has expired. Please Re-link your account in the Dashboard."
+        )
+
+    if e.resp.status == 403:
+        if "insufficientPermissions" in error_msg or "insufficient_scope" in error_msg:
+             raise HTTPException(
+                 status_code=403, 
+                 detail="DigiCard lacks permission to access Drive or Sheets. Please Re-link and ensure all checkboxes are checked."
+             )
+        if "usageLimits" in error_msg:
+             raise HTTPException(status_code=429, detail="Google API usage limit exceeded. Please try again later.")
+        
+        raise HTTPException(
+            status_code=403, 
+            detail="Google Access Denied. You may have revoked permissions in your Google Account settings."
+        )
+
+    if e.resp.status == 404:
+        raise HTTPException(
+            status_code=404, 
+            detail=f"The requested Google file or sheet was not found. It may have been deleted."
+        )
+    
+    if "storageQuotaExceeded" in error_reason:
+        raise HTTPException(status_code=507, detail="Your Google Drive storage is full.")
+
+    raise HTTPException(status_code=502, detail=f"Google Error during {context}: {error_msg}")
+
+# ==========================================
+# AUTHENTICATION
+# ==========================================
+
+def get_google_creds(user: User, db: Session):
+    if not user.google_refresh_token:
+        return None
+
+    creds = Credentials(
+        token=user.google_access_token,
+        refresh_token=user.google_refresh_token,
+        token_uri=user.google_token_uri,
+        client_id=os.environ.get("GOOGLE_CLIENT_ID"),
+        client_secret=os.environ.get("GOOGLE_CLIENT_SECRET"),
+        scopes=SCOPES
+    )
+
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            user.google_access_token = creds.token
+            db.add(user)
+            db.commit()
+        except RefreshError:
+            print(f"⚠️ Google Token Revoked for {user.email}. Disconnecting.")
+            user.google_connected = False
+            user.google_access_token = None
+            user.google_refresh_token = None
+            db.add(user)
+            db.commit()
+            return None
+        except Exception as e:
+            print(f"Token Refresh Network Error: {e}")
+            return None
+            
+    return creds
+
+def ensure_creds(user: User, db: Session):
+    creds = get_google_creds(user, db)
+    if not creds:
+        raise HTTPException(
+            status_code=403, 
+            detail="Google connection broken. Please Re-link Account."
+        )
+    return creds
+
+def verify_connection_health(user: User, db: Session):
+    creds = ensure_creds(user, db)
+    try:
+        drive_service = build('drive', 'v3', credentials=creds)
+        drive_service.files().list(pageSize=1, fields="files(id)").execute()
+        return True
+    except HttpError as e:
+        handle_google_api_error(e, "Connection Check")
+
+# ==========================================
+# DRIVE & FOLDER MANAGEMENT
+# ==========================================
+
+def get_or_create_folder(drive_service, folder_name, parent_id=None):
+    try:
+        query = f"mimeType='application/vnd.google-apps.folder' and name='{folder_name}' and trashed=false"
+        if parent_id:
+            query += f" and '{parent_id}' in parents"
+        
+        results = drive_service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
+        files = results.get('files', [])
+
+        if files: 
+            return files[0]['id']
+
+        metadata = {'name': folder_name, 'mimeType': 'application/vnd.google-apps.folder'}
+        if parent_id: metadata['parents'] = [parent_id]
+        
+        folder = drive_service.files().create(body=metadata, fields='id').execute()
+        return folder.get('id')
+    except HttpError as e:
+        handle_google_api_error(e, "Folder Creation")
+
+def get_app_folders(creds):
+    try:
+        service = build('drive', 'v3', credentials=creds)
+        main_id = get_or_create_folder(service, INTERNAL_FOLDER_NAME)
+        bulk_id = get_or_create_folder(service, BULK_IMAGES_FOLDER, parent_id=main_id)
+        return main_id, bulk_id
+    except HttpError as e:
+        handle_google_api_error(e, "Folder Setup")
+
+def get_or_create_app_folder(drive_service):
+    return get_or_create_folder(drive_service, INTERNAL_FOLDER_NAME)
+
+# ==========================================
+# SPREADSHEET INFRASTRUCTURE
+# ==========================================
+
+def ensure_bulk_sheets(service, spreadsheet_id):
+    try:
+        meta = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+        existing_titles = [s['properties']['title'] for s in meta.get('sheets', [])]
+
+        reqs = []
+        if STAGING_SHEET_NAME not in existing_titles:
+            reqs.append({'addSheet': {'properties': {'title': STAGING_SHEET_NAME}}})
+        if QUEUE_SHEET_NAME not in existing_titles:
+            reqs.append({'addSheet': {'properties': {'title': QUEUE_SHEET_NAME}}})
+        
+        if reqs:
+            service.spreadsheets().batchUpdate(
+                spreadsheetId=spreadsheet_id, body={'requests': reqs}
+            ).execute()
+    except HttpError as e:
+        handle_google_api_error(e, "Ensuring Bulk Sheets")
+
+def create_spreadsheet_in_folder(creds):
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        drive_service = build('drive', 'v3', credentials=creds)
+
+        folder_id = get_or_create_app_folder(drive_service)
+        if not folder_id: return None
+
+        file_metadata = {
+            'name': SHEET_FILENAME,
+            'parents': [folder_id],
+            'mimeType': 'application/vnd.google-apps.spreadsheet'
+        }
+        
+        file = drive_service.files().create(body=file_metadata, fields='id').execute()
+        ssid = file.get('id')
+
+        # Create with V2 Headers
+        service.spreadsheets().values().update(
+            spreadsheetId=ssid, range="A1", valueInputOption="RAW", body={'values': [HEADERS_V2]}
+        ).execute()
+
+        return ssid
+    except HttpError as e:
+        handle_google_api_error(e, "Spreadsheet Creation")
+        return None
+
+# ==========================================
+# SCHEMA MIGRATION LOGIC
+# ==========================================
+
+def ensure_schema_v2(service, spreadsheet_id):
+    """
+    Checks if the sheet is missing the 'Business Category' column (Old V1 Schema).
+    If missing, it inserts a column at Index 8 (Column I) and adds the header.
+    This shifts existing 'AI Notes' from I to J, preserving data.
+    """
+    try:
+        # 1. Fetch current headers (First row)
+        res = service.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id, range="A1:Z1"
+        ).execute()
+        headers = res.get('values', [[]])[0]
+
+        # Check for V2 Signature
+        if "Business Category" in headers:
+            return # Already V2
+
+        print("--- Migrating Sheet to V2 Schema (Adding Category Column) ---")
+
+        # 2. Get Sheet ID (Integer) for the first sheet (Contacts)
+        sheet_meta = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+        # Assuming contacts are on the first sheet
+        sheet_id = sheet_meta['sheets'][0]['properties']['sheetId']
+
+        # 3. Batch Update: Insert Column & Update Header
+        requests = [
+            {
+                "insertDimension": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": 8, # Index 8 is Column I
+                        "endIndex": 9
+                    },
+                    "inheritFromBefore": True
+                }
+            },
+            {
+                "updateCells": {
+                    "rows": [{
+                        "values": [{
+                            "userEnteredValue": {"stringValue": "Business Category"}
+                        }]
+                    }],
+                    "fields": "userEnteredValue",
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 0,
+                        "endRowIndex": 1,
+                        "startColumnIndex": 8,
+                        "endColumnIndex": 9
+                    }
+                }
+            }
+        ]
+
+        service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id, body={'requests': requests}
+        ).execute()
+        print("--- Migration Complete ---")
+
+    except HttpError as e:
+        print(f"Schema Migration Warning: {e}")
+        # Don't raise hard error, try to proceed with append
+    except Exception as e:
+        print(f"Schema Migration Error: {e}")
+
+# ==========================================
+# BULK UPLOAD LOGIC
+# ==========================================
+
+def stage_bulk_image(user: User, db: Session, file_obj: bytes, filename: str):
+    creds = ensure_creds(user, db)
+    try:
+        drive_service = build('drive', 'v3', credentials=creds)
+        sheets_service = build('sheets', 'v4', credentials=creds)
+
+        _, bulk_folder_id = get_app_folders(creds)
+        
+        file_metadata = {'name': filename, 'parents': [bulk_folder_id]}
+        media = MediaIoBaseUpload(io.BytesIO(file_obj), mimetype='image/jpeg', resumable=True)
+        
+        file = drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+        file_id = file.get('id')
+
+        ensure_bulk_sheets(sheets_service, user.google_spreadsheet_id)
+        
+        row = [file_id, "Pending Upload"]
+        sheets_service.spreadsheets().values().append(
+            spreadsheetId=user.google_spreadsheet_id,
+            range=f"{STAGING_SHEET_NAME}!A1",
+            valueInputOption="RAW",
+            body={'values': [row]}
+        ).execute()
+        
+        return file_id
+    except HttpError as e:
+        handle_google_api_error(e, "Staging Image")
+
+def check_staging_count(user: User, db: Session):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        ensure_bulk_sheets(service, user.google_spreadsheet_id)
+        
+        res = service.spreadsheets().values().get(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{STAGING_SHEET_NAME}!A:A"
+        ).execute()
+        values = res.get('values', [])
+        return len(values)
+    except HttpError as e:
+        handle_google_api_error(e, "Checking Bulk Status")
+
+def submit_bulk_session(user: User, db: Session):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        
+        res = service.spreadsheets().values().get(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{STAGING_SHEET_NAME}!A:B"
+        ).execute()
+        rows = res.get('values', [])
+        
+        if not rows: return 0
+
+        service.spreadsheets().values().append(
+            spreadsheetId=user.google_spreadsheet_id,
+            range=f"{QUEUE_SHEET_NAME}!A1",
+            valueInputOption="RAW",
+            body={'values': rows}
+        ).execute()
+
+        service.spreadsheets().values().clear(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{STAGING_SHEET_NAME}!A:B"
+        ).execute()
+        
+        return len(rows)
+    except HttpError as e:
+        handle_google_api_error(e, "Submitting Batch")
+
+def clear_staging_data(user: User, db: Session):
+    creds = ensure_creds(user, db)
+    try:
+        sheets_service = build('sheets', 'v4', credentials=creds)
+        drive_service = build('drive', 'v3', credentials=creds)
+        
+        res = sheets_service.spreadsheets().values().get(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{STAGING_SHEET_NAME}!A:A"
+        ).execute()
+        rows = res.get('values', [])
+
+        for row in rows:
+            if row and row[0]:
+                try:
+                    drive_service.files().delete(fileId=row[0]).execute()
+                except: pass
+
+        sheets_service.spreadsheets().values().clear(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{STAGING_SHEET_NAME}!A:B"
+        ).execute()
+    except HttpError as e:
+        handle_google_api_error(e, "Clearing Session")
+
+# ==========================================
+# BULK PROCESSING (BACKGROUND WORKER)
+# ==========================================
+
+def process_bulk_queue_sync(
+    user: User, db: Session, process_func: Callable[[bytes], dict],
+    email_func: Optional[Callable[[User, Session, dict], None]] = None
+):
+    print(f"--- Starting Bulk Processing for {user.email} ---")
+    creds = get_google_creds(user, db)
+    if not creds: return
+
+    sheets_service = build('sheets', 'v4', credentials=creds)
+    drive_service = build('drive', 'v3', credentials=creds)
+    
+    while True:
+        try:
+            res = sheets_service.spreadsheets().values().get(
+                spreadsheetId=user.google_spreadsheet_id, range=f"{QUEUE_SHEET_NAME}!A1:B1"
+            ).execute()
+            rows = res.get('values', [])
+            
+            if not rows: break
+
+            file_id = rows[0][0]
+            print(f"Processing Bulk File ID: {file_id}")
+
+            try:
+                request = drive_service.files().get_media(fileId=file_id)
+                fh = io.BytesIO()
+                downloader = MediaIoBaseDownload(fh, request)
+                done = False
+                while done is False: status, done = downloader.next_chunk()
+                fh.seek(0)
+                image_bytes = fh.read()
+            except Exception as e:
+                print(f"Failed to download {file_id}: {e}")
+                delete_top_row(sheets_service, user.google_spreadsheet_id)
+                continue
+
+            contact_data = process_func(image_bytes)
+            if isinstance(contact_data, list): contact_data = contact_data[0] if len(contact_data) > 0 else {}
+            if not isinstance(contact_data, dict): contact_data = {}
+
+            # NEW ROW STRUCTURE: Added Business Category (cat)
+            cat_str = ", ".join(contact_data.get('cat', [])) if contact_data.get('cat') else ""
+            row_data = [
+                ", ".join(contact_data.get('fn',[])),  
+                contact_data.get('org', ''),            
+                ", ".join(contact_data.get('tel',[])), 
+                contact_data.get('title', ''),          
+                ", ".join(contact_data.get('email',[])),
+                ", ".join(contact_data.get('url',[])),
+                ", ".join(contact_data.get('adr',[])),
+                "Bulk Import",
+                cat_str,              
+                contact_data.get('notes', '')
+            ]
+            
+            append_to_sheet(user, db, row_data)
+
+            if user.email_feature_enabled and email_func and contact_data.get('email'):
+                try: email_func(user, db, contact_data)
+                except: pass
+
+            try: drive_service.files().delete(fileId=file_id).execute()
+            except: pass
+
+            delete_top_row(sheets_service, user.google_spreadsheet_id)
+
+        except Exception as e:
+            print(f"CRITICAL ERROR processing bulk item: {e}")
+            break
+
+def delete_top_row(service, spreadsheet_id):
+    try:
+        meta = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+        sheet_id = next(s['properties']['sheetId'] for s in meta['sheets'] if s['properties']['title'] == QUEUE_SHEET_NAME)
+        req = {"deleteDimension": {"range": {"sheetId": sheet_id, "dimension": "ROWS", "startIndex": 0, "endIndex": 1}}}
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={'requests': [req]}).execute()
+    except: pass
+
+# ==========================================
+# CONTACT MANAGEMENT (SINGLE)
+# ==========================================
+
+def append_to_sheet(user: User, db: Session, row_data: list):
+    creds = ensure_creds(user, db)
+    service = build('sheets', 'v4', credentials=creds)
+
+    # --- MIGRATION CHECK ---
+    # Before appending, check if sheet needs column update
+    ensure_schema_v2(service, user.google_spreadsheet_id)
+
+    try:
+        body = {'values': [row_data]}
+        service.spreadsheets().values().append(
+            spreadsheetId=user.google_spreadsheet_id,
+            range="A1", valueInputOption="USER_ENTERED", body=body
+        ).execute()
+        return "Appended"
+
+    except HttpError as e:
+        if e.resp.status == 404:
+            print("Sheet missing (404). Recreating infrastructure...")
+            new_id = create_spreadsheet_in_folder(creds)
+            if new_id:
+                user.google_spreadsheet_id = new_id
+                db.add(user)
+                db.commit()
+                append_to_sheet(user, db, row_data)
+                return "Recreated"
+        
+        handle_google_api_error(e, "Saving Contact")
+
+# ==========================================
+# EMAIL & TEMPLATE MANAGEMENT
+# ==========================================
+
+def get_or_create_template_sheet(service, spreadsheet_id):
+    sheet_metadata = service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+    sheets = sheet_metadata.get('sheets', '')
+    for s in sheets:
+        if s['properties']['title'] == TEMPLATE_SHEET_NAME: return
+
+    req = {'addSheet': {'properties': {'title': TEMPLATE_SHEET_NAME}}}
+    service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={'requests': [req]}).execute()
+    
+    headers = ["ID", "Subject", "Body", "Is Active"]
+    service.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id, range=f"{TEMPLATE_SHEET_NAME}!A1", valueInputOption="RAW", body={'values': [headers]}
+    ).execute()
+
+def fetch_templates(user: User, db: Session):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        get_or_create_template_sheet(service, user.google_spreadsheet_id)
+        
+        result = service.spreadsheets().values().get(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{TEMPLATE_SHEET_NAME}!A2:D"
+        ).execute()
+        
+        rows = result.get('values', [])
+        templates = []
+        for idx, row in enumerate(rows):
+            if len(row) < 3: continue
+            templates.append({
+                "row_id": idx + 2,
+                "id": row[0],
+                "subject": row[1],
+                "body": row[2],
+                "active": row[3] if len(row) > 3 else "FALSE"
+            })
+        return templates
+    except HttpError as e:
+        handle_google_api_error(e, "Fetching Templates")
+
+def add_template(user: User, db: Session, subject: str, body: str):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        current = fetch_templates(user, db)
+        if len(current) >= 5: raise HTTPException(400, "Maximum of 5 templates allowed.")
+
+        import uuid
+        new_id = str(uuid.uuid4())[:8]
+        row = [new_id, subject, body, "FALSE"]
+        
+        service.spreadsheets().values().append(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{TEMPLATE_SHEET_NAME}!A1", valueInputOption="USER_ENTERED", body={'values': [row]}
+        ).execute()
+        return {"status": "created"}
+    except HttpError as e:
+        handle_google_api_error(e, "Creating Template")
+
+def update_template_content(user: User, db: Session, row_id: int, subject: str, body: str):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        service.spreadsheets().values().update(
+            spreadsheetId=user.google_spreadsheet_id, range=f"{TEMPLATE_SHEET_NAME}!B{row_id}:C{row_id}",
+            valueInputOption="USER_ENTERED", body={'values': [[subject, body]]}
+        ).execute()
+        return {"status": "updated"}
+    except HttpError as e:
+        handle_google_api_error(e, "Updating Template")
+
+def set_active_template(user: User, db: Session, target_row_id: int, make_active: bool):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('sheets', 'v4', credentials=creds)
+        templates = fetch_templates(user, db)
+        data = []
+        for t in templates:
+            val = "FALSE"
+            if t['row_id'] == target_row_id and make_active: val = "TRUE"
+            data.append({"range": f"{TEMPLATE_SHEET_NAME}!D{t['row_id']}", "values": [[val]]})
+            
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=user.google_spreadsheet_id, body={"valueInputOption": "USER_ENTERED", "data": data}
+        ).execute()
+        return {"status": "updated"}
+    except HttpError as e:
+        handle_google_api_error(e, "Activating Template")
+
+def send_gmail(user: User, db: Session, to_email: str, subject: str, body_html: str):
+    creds = ensure_creds(user, db)
+    try:
+        service = build('gmail', 'v1', credentials=creds)
+        message = MIMEText(body_html, 'html')
+        message['to'] = to_email
+        message['subject'] = subject
+        raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+        service.users().messages().send(userId='me', body={'raw': raw}).execute()
+    except HttpError as e:
+        handle_google_api_error(e, "Sending Email")
+--------------------
+END OF FILE: backend\google_utils.py
+
+
+START OF FILE: backend\main.py
+--------------------
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Request, BackgroundTasks
+from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+from sqlmodel import Session, select
+from pydantic import BaseModel
+from datetime import datetime, timedelta
+from jose import JWTError, jwt
+import uuid
+import httpx 
+import json
+import base64
+import os
+import io
+import asyncio
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+
+# AI Imports
+from litellm import acompletion, completion 
+
+# Allow non-HTTPS for OAuth dev environment
+os.environ['OAUTHLIB_RELAX_TOKEN_SCOPE'] = '1' 
+
+from backend.database import create_db_and_tables, get_session, User, verify_password, get_password_hash
+from backend.google_utils import (
+    append_to_sheet, 
+    get_google_creds, 
+    create_spreadsheet_in_folder, 
+    fetch_templates, 
+    add_template, 
+    set_active_template, 
+    update_template_content, 
+    send_gmail, 
+    stage_bulk_image, 
+    submit_bulk_session, 
+    clear_staging_data, 
+    check_staging_count, 
+    process_bulk_queue_sync,
+    handle_google_api_error,
+    verify_connection_health,
+    ensure_creds
+)
+
+app = FastAPI()
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+SECRET_KEY = "CHANGE_THIS_IN_PROD_TO_A_LONG_RANDOM_STRING"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 43200 
+
+os.environ["GEMINI_API_KEY"] = "AIzaSyD6949WE2SQ5LRX_fCGkUDrsnYnm-j6clE" # AIzaSyDRRPeZ5N1aS6Rpjc6iIZfXZX1OHQZKf5I
+os.environ["GOOGLE_CLIENT_ID"] = "437287797812-nd6mj2jsenlj5bar5nnooqitu13evvd0.apps.googleusercontent.com"
+os.environ["GOOGLE_CLIENT_SECRET"] = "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"
+
+REDIRECT_URI = "https://192.168.29.234.sslip.io:8000/api/auth/google/callback"
+
+GOOGLE_SCOPES = [
+    'openid',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+    'https://www.googleapis.com/auth/drive',        
+    'https://www.googleapis.com/auth/gmail.modify', 
+    'https://www.googleapis.com/auth/gmail.send'
+]
+
+LLM_MODEL = "gemini/gemini-flash-lite-latest" 
+OCR_SERVICE_URL = "http://localhost:8001/extract"
+
+# VCard Schema
+VCF_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "fn": {"type": "array", "items": {"type": "string"}},
+        "org": {"type": ["string", "null"]},
+        "title": {"type": ["string", "null"]},
+        "tel": {"type": "array", "items": {"type": "string"}},
+        "email": {"type": "array", "items": {"type": "string"}},
+        "url": {"type": "array", "items": {"type": "string"}},
+        "adr": {"type": "array", "items": {"type": "string"}},
+        "cat": {
+            "type": "array", 
+            "items": {"type": "string"},
+            "description": "Specific business category e.g. Plumbing, Legal, Software, Forex Trading"
+        },
+        "notes": {"type": ["string", "null"]}
+    },
+    "required": ["fn"]
+}
+
+origins = ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("startup")
+def on_startup():
+    create_db_and_tables()
+
+# ==========================================
+# 2. DATA MODELS
+# ==========================================
+class UserLogin(BaseModel):
+    email: str
+    password: str
+
+class UserCreate(BaseModel):
+    email: str
+    password: str
+
+class ContactSave(BaseModel):
+    fn: list = []
+    org: str = ""
+    title: str = ""
+    tel: list = []
+    email: list = []
+    url: list = []
+    adr: list = []
+    cat: list = []  # Added Business Category
+    notes: str = ""
+
+class TemplateCreate(BaseModel):
+    subject: str
+    body: str
+
+# ==========================================
+# 3. AUTHENTICATION HELPERS & ENDPOINTS
+# ==========================================
+
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def get_current_user(token: str, db: Session):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        email = payload.get("sub")
+        sid = payload.get("sid")
+        if not email or not sid: 
+            raise HTTPException(status_code=401, detail="Invalid token")
+        
+        statement = select(User).where(User.email == email)
+        user = db.exec(statement).first()
+        
+        if not user or user.current_session_id != sid:
+            raise HTTPException(status_code=401, detail="Session expired")
+        
+        return user
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Could not validate credentials")
+
+@app.post("/api/register")
+def register(user_data: UserCreate, db: Session = Depends(get_session)):
+    statement = select(User).where(User.email == user_data.email)
+    existing_user = db.exec(statement).first()
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    new_user = User(email=user_data.email, password_hash=get_password_hash(user_data.password))
+    db.add(new_user)
+    db.commit()
+    return {"message": "User created successfully"}
+
+@app.post("/api/check-status")
+def check_user_status(user_data: UserLogin, db: Session = Depends(get_session)):
+    statement = select(User).where(User.email == user_data.email)
+    user = db.exec(statement).first()
+    
+    if not user or not verify_password(user_data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if user.current_session_id:
+        return {"status": "active", "message": "User is currently logged in."}
+    return {"status": "inactive", "message": "Ready to login."}
+
+@app.post("/api/login")
+def login(user_data: UserLogin, db: Session = Depends(get_session)):
+    statement = select(User).where(User.email == user_data.email)
+    user = db.exec(statement).first()
+    
+    if not user or not verify_password(user_data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    session_id = str(uuid.uuid4())
+    user.current_session_id = session_id
+    db.add(user)
+    db.commit()
+
+    access_token = create_access_token(data={"sub": user.email, "sid": session_id})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@app.get("/api/me")
+def get_user_info(token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    return {
+        "email": user.email,
+        "status": "active",
+        "google_connected": user.google_connected
+    }
+
+@app.post("/api/logout")
+def logout(token: str, db: Session = Depends(get_session)):
+    try:
+        user = get_current_user(token, db)
+        user.current_session_id = None
+        db.add(user)
+        db.commit()
+    except: pass 
+    return {"message": "Logged out"}
+
+# ==========================================
+# 4. GOOGLE OAUTH ENDPOINTS
+# ==========================================
+
+@app.get("/api/auth/google/login")
+def login_with_google():
+    client_config = {
+        "web": {
+            "client_id": os.environ.get("GOOGLE_CLIENT_ID"),
+            "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET"),
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    }
+    flow = Flow.from_client_config(client_config, scopes=GOOGLE_SCOPES, redirect_uri=REDIRECT_URI)
+    auth_url, _ = flow.authorization_url(access_type='offline', include_granted_scopes='true', state="login_flow", prompt='consent')
+    return {"auth_url": auth_url}
+
+@app.get("/api/auth/google/link")
+def link_google_account(token: str, db: Session = Depends(get_session)):
+    get_current_user(token, db) 
+    client_config = {
+        "web": {
+            "client_id": os.environ.get("GOOGLE_CLIENT_ID"),
+            "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET"),
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    }
+    flow = Flow.from_client_config(client_config, scopes=GOOGLE_SCOPES, redirect_uri=REDIRECT_URI)
+    auth_url, _ = flow.authorization_url(access_type='offline', include_granted_scopes='true', state=token, prompt='consent')
+    return {"auth_url": auth_url}
+
+@app.get("/api/auth/google/callback")
+def google_callback(state: str, code: str, db: Session = Depends(get_session)):
+    try:
+        client_config = {
+            "web": {
+                "client_id": os.environ.get("GOOGLE_CLIENT_ID"),
+                "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET"),
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        }
+        flow = Flow.from_client_config(client_config, scopes=GOOGLE_SCOPES, redirect_uri=REDIRECT_URI)
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        user = None
+
+        if state == "login_flow":
+            user_info_service = build('oauth2', 'v2', credentials=creds)
+            user_info = user_info_service.userinfo().get().execute()
+            email = user_info.get('email')
+            
+            statement = select(User).where(User.email == email)
+            user = db.exec(statement).first()
+            if not user:
+                user = User(email=email, password_hash="GOOGLE_LINKED_ACCOUNT")
+                db.add(user)
+                db.commit()
+                db.refresh(user)
+        else:
+            user = get_current_user(state, db)
+
+        user.google_access_token = creds.token
+        if creds.refresh_token:
+            user.google_refresh_token = creds.refresh_token
+        user.google_connected = True
+        
+        if not user.google_spreadsheet_id:
+            try:
+                from backend.google_utils import create_spreadsheet_in_folder
+                ssid = create_spreadsheet_in_folder(creds)
+                if ssid: user.google_spreadsheet_id = ssid
+            except: pass 
+
+        session_id = str(uuid.uuid4())
+        user.current_session_id = session_id
+        db.add(user)
+        db.commit()
+
+        app_token = create_access_token(data={"sub": user.email, "sid": session_id})
+        return RedirectResponse(url=f"/?token={app_token}")
+
+    except Exception as e:
+        return {"error": f"Google Auth Failed: {str(e)}"}
+
+@app.get("/api/auth/google/verify")
+def verify_google_status(token: str, db: Session = Depends(get_session)):
+    """Explicitly checks if the Google token is valid and has permissions."""
+    user = get_current_user(token, db)
+    if not user.google_connected:
+        raise HTTPException(status_code=400, detail="Google Account not connected")
+    
+    try:
+        verify_connection_health(user, db)
+        return {"status": "valid", "detail": "Connection Healthy"}
+    except HTTPException as e:
+        raise e 
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==========================================
+# 5. CORE PROCESSING LOGIC
+# ==========================================
+
+async def async_process_image_logic(image_bytes: bytes, raw_text: str = ""):
+    base64_image = base64.b64encode(image_bytes).decode('utf-8')
+    system_prompt = f"""
+    You are an expert data extraction AI.
+    Extract contact details into this valid JSON object matching this schema exactly:
+    {json.dumps(VCF_SCHEMA)}
+    
+    CRITICAL: Analyze the business nature (e.g. Plumbing, IT Services, Legal, Forex) based on the text/images and populate the 'cat' field.
+    OCR Text Context: {raw_text}
+    """
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": system_prompt},
+                {"type": "image_url", "image_url": { "url": f"data:image/jpeg;base64,{base64_image}" }}
+            ]
+        }
+    ]
+    try:
+        response = await acompletion(
+            model=LLM_MODEL, messages=messages, response_format={ "type": "json_object" }
+        )
+        content = response.choices[0].message.content
+        if content.startswith("```json"): 
+            content = content.replace("```json", "").replace("```", "")
+        data = json.loads(content)
+        if isinstance(data, list): return data[0] if len(data) > 0 else {}
+        return data
+    except Exception as e:
+        print(f"AI Processing Error: {e}")
+        return {}
+
+def sync_process_image_logic(image_bytes: bytes) -> dict:
+    raw_text = ""
+    try:
+        with httpx.Client() as client:
+            files = {'file': ('scan.jpg', image_bytes, 'image/jpeg')}
+            res = client.post(OCR_SERVICE_URL, files=files, timeout=30.0)
+            if res.status_code == 200: raw_text = res.json().get("full_text", "")
+    except: pass
+
+    base64_image = base64.b64encode(image_bytes).decode('utf-8')
+    system_prompt = f"Extract JSON Schema: {json.dumps(VCF_SCHEMA)}\nAnalyze Business Category (e.g. Plumbing, Legal) into 'cat' field.\nOCR: {raw_text}"
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": system_prompt},
+                {"type": "image_url", "image_url": { "url": f"data:image/jpeg;base64,{base64_image}" }}
+            ]
+        }
+    ]
+    try:
+        response = completion(model=LLM_MODEL, messages=messages, response_format={ "type": "json_object" })
+        content = response.choices[0].message.content
+        if content.startswith("```json"): content = content.replace("```json", "").replace("```", "")
+        data = json.loads(content)
+        if isinstance(data, list): return data[0] if len(data) > 0 else {}
+        return data
+    except: return {}
+
+# --- EMAIL LOGIC ---
+def normalize_emails(email_input) -> list:
+    import re
+    if not email_input: return []
+    if isinstance(email_input, str): email_input = [email_input]
+    valid_emails = []
+    email_regex = r"[^@\s]+@[^@\s]+\.[^@\s]+"
+    for item in email_input:
+        if not item: continue
+        parts = re.split(r'[;,\s\n]+', str(item))
+        for part in parts:
+            part = part.strip().strip(".'\"")
+            if part and re.match(email_regex, part): valid_emails.append(part)
+    return list(set(valid_emails))
+
+def generate_email_prompt(template, contact_data):
+    name = contact_data.get('fn', ['there'])[0] if contact_data.get('fn') else 'there'
+    org = contact_data.get('org') or 'your company'
+    notes = contact_data.get('notes') or ''
+    return f"""
+    Write a personalized email based on:
+    SUBJECT: {template['subject']}
+    INTENT: {template['body']}
+    RECIPIENT: Name: {name}, Company: {org}, Notes: {notes}
+    Return JSON: {{ "subject": "...", "body": "HTML Body..." }}
+    """
+
+async def process_and_send_email(user_email: str, contact_data: dict, db_session: Session):
+    statement = select(User).where(User.email == user_email)
+    user = db_session.exec(statement).first()
+    if not user or not user.email_feature_enabled: return
+    emails = normalize_emails(contact_data.get('email', []))
+    if not emails: return
+    
+    try:
+        templates = fetch_templates(user, db_session)
+        active_tpl = next((t for t in templates if t['active'] == 'TRUE'), None)
+        if not active_tpl: return
+
+        prompt = generate_email_prompt(active_tpl, contact_data)
+        response = await acompletion(model=LLM_MODEL, messages=[{"role": "user", "content": prompt}], response_format={ "type": "json_object" })
+        content = json.loads(response.choices[0].message.content.replace("```json", "").replace("```", ""))
+        
+        for email_addr in emails:
+            try: send_gmail(user, db_session, email_addr, content['subject'], content['body'])
+            except: pass
+    except: pass
+
+def sync_email_generation_and_send(user: User, db: Session, contact_data: dict):
+    emails = normalize_emails(contact_data.get('email', []))
+    if not emails: return
+    try:
+        templates = fetch_templates(user, db)
+        active_tpl = next((t for t in templates if t['active'] == 'TRUE'), None)
+        if not active_tpl: return
+        prompt = generate_email_prompt(active_tpl, contact_data)
+        response = completion(model=LLM_MODEL, messages=[{"role": "user", "content": prompt}], response_format={ "type": "json_object" })
+        content = json.loads(response.choices[0].message.content.replace("```json", "").replace("```", ""))
+        for email_addr in emails:
+            try: send_gmail(user, db, email_addr, content['subject'], content['body'])
+            except: pass
+    except: pass
+
+def background_bulk_worker(user_email: str, db_session: Session):
+    statement = select(User).where(User.email == user_email)
+    user = db_session.exec(statement).first()
+    if not user: return
+    process_bulk_queue_sync(user, db_session, process_func=sync_process_image_logic, email_func=sync_email_generation_and_send)
+
+# ==========================================
+# 7. SCANNING & BULK ENDPOINTS
+# ==========================================
+
+@app.post("/api/scan")
+async def scan_card(
+    file: UploadFile = File(...), 
+    token: str = None, 
+    bulk_stage: bool = False,
+    db: Session = Depends(get_session)
+):
+    if not token: raise HTTPException(status_code=401, detail="Missing token")
+    user = get_current_user(token, db)
+    file_bytes = await file.read()
+
+    # MODE A: BULK STAGING
+    if bulk_stage:
+        if not user.google_connected: 
+            raise HTTPException(status_code=403, detail="Please link Google Account for Bulk Mode.")
+        
+        try:
+            filename = f"bulk_{int(datetime.utcnow().timestamp())}_{uuid.uuid4().hex[:4]}.jpg"
+            file_id = stage_bulk_image(user, db, file_bytes, filename)
+            count = check_staging_count(user, db)
+            return {"status": "staged", "count": count, "file_id": file_id}
+        except HTTPException as e:
+            raise e 
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Upload Failed: {str(e)}")
+
+    # MODE B: SINGLE SCAN
+    raw_text = ""
+    try:
+        async with httpx.AsyncClient() as client:
+            files = {'file': (file.filename, file_bytes, file.content_type)}
+            res = await client.post(OCR_SERVICE_URL, files=files, timeout=30.0)
+            if res.status_code == 200: raw_text = res.json().get("full_text", "")
+    except: pass
+
+    structured_data = await async_process_image_logic(file_bytes, raw_text)
+    return {"raw_text": raw_text, "structured": structured_data}
+
+@app.post("/api/bulk/submit")
+def submit_bulk(token: str, background_tasks: BackgroundTasks, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    if not user.google_connected: raise HTTPException(status_code=400, detail="Google not connected")
+
+    try:
+        count = submit_bulk_session(user, db)
+        if count > 0: background_tasks.add_task(background_bulk_worker, user.email, db)
+        return {"status": "submitted", "count": count}
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/bulk/cancel")
+def cancel_bulk(token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    try:
+        clear_staging_data(user, db)
+        return {"status": "cleared"}
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/bulk/check")
+def check_bulk_status(token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    if not user.google_connected: return {"count": 0}
+    
+    try:
+        count = check_staging_count(user, db)
+        return {"count": count}
+    except HTTPException as e:
+        raise e
+    except: return {"count": 0}
+
+# ==========================================
+# 8. CONTACT SAVING & EXPORT
+# ==========================================
+
+@app.post("/api/contacts/save")
+def save_contact_to_google(
+    contact: ContactSave, 
+    token: str, 
+    background_tasks: BackgroundTasks, 
+    db: Session = Depends(get_session)
+):
+    user = get_current_user(token, db)
+    if not user.google_connected:
+        return {"status": "skipped", "detail": "Saved locally only (Google not linked)."}
+
+    # Update Row: Add Business Category (cat)
+    cat_str = ", ".join(contact.cat) if contact.cat else ""
+    row_data = [
+        ", ".join(contact.fn), contact.org, ", ".join(contact.tel), 
+        contact.title, ", ".join(contact.email), ", ".join(contact.url), 
+        ", ".join(contact.adr), "General", cat_str, contact.notes
+    ]
+    
+    try:
+        append_to_sheet(user, db, row_data)
+        if user.email_feature_enabled and contact.email:
+            background_tasks.add_task(process_and_send_email, user.email, contact.dict(), db)
+            return {"status": "success", "detail": "Saved to Google Sheet & Email Queued."}
+        return {"status": "success", "detail": "Saved to Google Sheet."}
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        return {"status": "error", "detail": str(e)}
+
+@app.get("/api/contacts/export")
+def export_contacts(token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    if not user.google_connected: raise HTTPException(status_code=400, detail="Google not connected")
+    
+    creds = get_google_creds(user, db)
+    if not creds: raise HTTPException(status_code=403, detail="Google Auth Revoked")
+
+    try:
+        drive_service = build('drive', 'v3', credentials=creds)
+        file_data = drive_service.files().export_media(
+            fileId=user.google_spreadsheet_id,
+            mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        ).execute()
+        return StreamingResponse(
+            io.BytesIO(file_data),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": "attachment; filename=DigiCard_Contacts.xlsx"}
+        )
+    except HttpError as e:
+        handle_google_api_error(e, "Exporting Contacts")
+
+# ==========================================
+# 9. EMAIL SETTINGS ENDPOINTS
+# ==========================================
+
+@app.get("/api/email/settings")
+def get_email_settings(token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    if not user.google_connected: raise HTTPException(status_code=400, detail="Google not connected")
+    
+    try:
+        templates = fetch_templates(user, db)
+        return {"enabled": user.email_feature_enabled, "templates": templates, "count": len(templates)}
+    except HTTPException as e: raise e
+
+@app.post("/api/email/toggle")
+def toggle_email_feature(enabled: bool, token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    if enabled:
+        try:
+            templates = fetch_templates(user, db)
+            if not any(t['active'] == 'TRUE' for t in templates):
+                raise HTTPException(status_code=400, detail="Please set at least one active template before enabling.")
+        except HTTPException as e: raise e
+
+    user.email_feature_enabled = enabled
+    db.add(user)
+    db.commit()
+    return {"status": "success", "enabled": enabled}
+
+@app.post("/api/email/templates")
+def create_template_endpoint(tpl: TemplateCreate, token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    return add_template(user, db, tpl.subject, tpl.body)
+
+@app.put("/api/email/templates/{row_id}")
+def update_template_endpoint(row_id: int, tpl: TemplateCreate, token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    return update_template_content(user, db, row_id, tpl.subject, tpl.body)
+
+@app.post("/api/email/templates/{row_id}/activate")
+def activate_template_endpoint(row_id: int, active: bool, token: str, db: Session = Depends(get_session)):
+    user = get_current_user(token, db)
+    return set_active_template(user, db, row_id, active)
+
+app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
+--------------------
+END OF FILE: backend\main.py
+
+
+START OF FILE: backend\__init__.py
+--------------------
+
+--------------------
+END OF FILE: backend\__init__.py
+
+
+START OF FILE: certs\localhost+1-key.pem
+--------------------
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtd/cbDHFG9Tqv
+i78/01jplVopdQTBbQwi40DsPnM+LR2/37jPnsbQaaDl3GWnFqN3OjBPjKokTigW
+7VEtilnytcGUhOg3BFZsK+4YsbywaeHMbtTALoifjkHPq2P6F2/h7QNetd93O+wO
+8JK6If2q0ToLrdqdjVrtgYcMQHwPKDszOyEOQ9pAurNi/pvfj5FfAkthpCvTRYG8
+T40CdU++HH0lt/xATJTacprVDFrClUFsyJ1sv+MunF2HBqPP29rWNi9BCnuHjmln
+nSaL2SMqOCwQi3gKl7KIuCqqftwvLOwgZygzq7ZoDtjXWtSM8fTTPGi469d/gikN
+eAEPxlElAgMBAAECggEAf20WmkoDlEpkN7wCW1JXiA7sUnPhcG04cxBZCrG9Wjku
+F1qymeFazpIpXXEPQzSAE/8sqeL8wPqgvGbMMRXmiUI213DiXDfVfFSw7Hbz0uuU
+sOXhZuNH/V00vuZ55Kb+ywmeZh5X73CXMUpLnmuFuctERnwJkZ7a4ok5uShNeZuv
+zyZKGiZ7vv3aQk8r0+dNN6Na51/M3O1GzZGOIYH7MLCZrG7Imko3VLean8bfFaok
+W4/43wHhh24DF/0JFRK7h8uj/CbeLQ3hABIj3G0NzxxKj0Z4YsjiJCMDO4crvCCU
+jJu95vbJwseKVD5o7wkA5gJp3SWcVx6ChmwelZ5aQQKBgQDFdclaVGVBpAgkIPds
+PfBGKba686ba/Ata/tf9f29sekWV/JQ3cKYsNQIubbIY00w1HrOzrzxo03y8VL/o
+3twXLHD7cuMrP5qJsiaOJgQem2Lc8OHD3IZyhL/e0izewAGGSTHdyiaO6OPTKfnB
+Dk1ChlOTw9C/KFdjZ6s3xrd9PQKBgQDg5VjiG/9XrSRDudC+ZIGgURT4hez1I9/T
+9jmnmEr1rn2LRxYFyVmB8/xdbsHh5V3nUT0UdOnnGsW6PgcKe0Sy0G8GxuVUv45L
+9wCAmpPt2dUIyOU7GiQRx2K54nQXIfTNwDwNTG3etjLE89rSW2YLe1tqjffqoxvJ
++KJV+CEyCQKBgQCEtWsESKBdA29tSLLBjsdDgJmNAGBt4OOI3qovd0xdrbfC3CSJ
+Ni6Ym2/B4HvH74rSULYZ13ZURX8Z3CO20ME+2eF9PXOsB21HifIbqzUtlOVW9JXn
+WvkJUmrZyIvbkVP0+pCHLWvItIEZ1KZEt+X5Bep57ysGrog9CNmr/OQpSQKBgQCP
+r/jp/hlWWzkgTEgiXPS1CRjs8CRFO3Z2ZorPmW3LKoDry682Yz7c2JYU2/7j5Tfp
+4u2zdD89eM18AMVe3QM3fBRzsAA19W1k+5tGj3yUKukBg9lxuXHyKgHZ4eVqIjfW
+fUvg80P/V0l4rJTScbLxAw+VNL+BGlVW5ZRSeQY8gQKBgFdtdLdnk0TN/YiMDNjS
+dmwybAP30L4lkZcgbxlHnIOnaTBvT5LstX/rP9y0eQuSLmxcUCuuZ09q3e9jkMjO
+iYa8FxPu/kF3rRDS+vnXOe2zZ0Pa84J7AV+XgiG2pbx8Vlmh/5Iul7G6jAcg98tK
+Ehtm4jbTvIrT3H8p/xHg9D+X
+-----END PRIVATE KEY-----
+
+--------------------
+END OF FILE: certs\localhost+1-key.pem
+
+
+START OF FILE: certs\localhost+1.pem
+--------------------
+-----BEGIN CERTIFICATE-----
+MIIEVjCCAr6gAwIBAgIRAODVruimuWTH/5gXHp26m8MwDQYJKoZIhvcNAQELBQAw
+gYsxHjAcBgNVBAoTFW1rY2VydCBkZXZlbG9wbWVudCBDQTEwMC4GA1UECwwnREVT
+S1RPUC04ODBNTEtNXHNhbWFydGhAREVTS1RPUC04ODBNTEtNMTcwNQYDVQQDDC5t
+a2NlcnQgREVTS1RPUC04ODBNTEtNXHNhbWFydGhAREVTS1RPUC04ODBNTEtNMB4X
+DTI1MTIxNTA3NTE1NloXDTI4MDMxNTA3NTE1NlowWzEnMCUGA1UEChMebWtjZXJ0
+IGRldmVsb3BtZW50IGNlcnRpZmljYXRlMTAwLgYDVQQLDCdERVNLVE9QLTg4ME1M
+S01cc2FtYXJ0aEBERVNLVE9QLTg4ME1MS00wggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQCtd/cbDHFG9Tqvi78/01jplVopdQTBbQwi40DsPnM+LR2/37jP
+nsbQaaDl3GWnFqN3OjBPjKokTigW7VEtilnytcGUhOg3BFZsK+4YsbywaeHMbtTA
+LoifjkHPq2P6F2/h7QNetd93O+wO8JK6If2q0ToLrdqdjVrtgYcMQHwPKDszOyEO
+Q9pAurNi/pvfj5FfAkthpCvTRYG8T40CdU++HH0lt/xATJTacprVDFrClUFsyJ1s
+v+MunF2HBqPP29rWNi9BCnuHjmlnnSaL2SMqOCwQi3gKl7KIuCqqftwvLOwgZygz
+q7ZoDtjXWtSM8fTTPGi469d/gikNeAEPxlElAgMBAAGjZDBiMA4GA1UdDwEB/wQE
+AwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATAfBgNVHSMEGDAWgBRlBngwcbP0d4Mj
+eDLmMuAMZ3+/DzAaBgNVHREEEzARgglsb2NhbGhvc3SHBMCoHeowDQYJKoZIhvcN
+AQELBQADggGBAFMno9e59zldgu74+fjlB/LacmIqmE83sDzG2OiFQ8RM2lWtNeTn
+uhPxEzqkxLLbgOnChxFcuglZ3MmVAIC/zROgZF7ZZI8j5Gse0Bcv/5TRDKhK4HAe
+v5FRMPHb5yJ/q79jczdZg0+pDDsgj5U+zQZ4SJc+h/qQr32DushesfKmygs7lGcO
+gaAl50nrCCDONpeUO+B6YfwwJLR8Lf4RpoxbVnVdHm1+zXFabMb9w3ht0cpO38IV
+aU90S2ohoLnAwpf2H5BeAYhkRyxSODWYTQFnPLqOa6HPNdDJc8tJSrGwcKTtvE7a
+j4EJe4ze0yzVyGi/RaAP1b0xINkJnc8zDa8oVqVdB2wnR0I50wpcWh76A/tHbYE7
+y1R7l8wvoNjzy9IyaxWkcv0cBYpiB8NiPuQz1LX0dNzRAt3hhOB4Yu7E7BGeXi/h
+yghgGatM1pAB1E9jW30IH9k56YB0k2paHUg0m3EjPFi3gfF41Jm1O7Em+tZfL/XU
+8MB/Ibw4CyEy2A==
+-----END CERTIFICATE-----
+
+--------------------
+END OF FILE: certs\localhost+1.pem
+
+
+START OF FILE: frontend\app.js
+--------------------
+/**
+ * DIGICARD APP LOGIC
+ * Version: Production Ready (Phase 6 - Optimization & UI Polish)
+ * Updates:
+ * - Added Business Category field support (VCF + Sheet)
+ * - Replaced native confirm() with Modal
+ * - "Humanized" all error messages
+ */
+
+// ==========================================
+// 1. INIT & SCROLL BEHAVIOR
+// ==========================================
+
+// Prevent scrolling on body but allow interaction with specific controls
+document.addEventListener('touchmove', function(e) {
+    const isScrollable = e.target.closest('.scrollable');
+    const isInteractive = 
+        e.target.closest('button') || 
+        e.target.closest('.switch') || 
+        e.target.closest('input') || 
+        e.target.closest('.control-side') || 
+        e.target.closest('.slider');
+
+    if (!isScrollable && !isInteractive) {
+        e.preventDefault();
+    }
+}, { passive: false });
+
+document.addEventListener('DOMContentLoaded', () => {
+    // 1. Handle URL Token (Google Login Return)
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlToken = urlParams.get('token');
+
+    if (urlToken) {
+        localStorage.setItem('access_token', urlToken);
+        state.token = urlToken;
+        // Clean URL to prevent re-execution on refresh
+        window.history.replaceState({}, document.title, "/");
+    } else {
+        state.token = localStorage.getItem('access_token');
+    }
+
+    // 2. Setup Listeners (Buttons, Toggles, etc.)
+    setupEventListeners();
+    
+    // 3. Check Session -> IF Valid, THEN Start Camera
+    checkSessionAndRecovery(); 
+});
+
+// ==========================================
+// 2. STATE MANAGEMENT
+// ==========================================
+const state = {
+    userEmail: null,
+    token: localStorage.getItem('access_token'),
+    
+    // Scanning Modes
+    mode: 'single',   // 'single' | 'dual'
+    isBulk: false,    // Toggle state
+    isLoginView: true,
+    isGoogleConnected: false,
+    
+    // Logic State
+    bulkCountServer: 0, // Count confirmed by server
+    uploadingCount: 0,  // Count currently in network flight (Optimistic UI)
+    tempFront: null,    // Blob for front image (Dual Mode)
+    
+    // Background Queues (Client Side)
+    stitchQueue: [],    // { front: Blob, back: Blob }
+    uploadQueue: [],    // { blob: Blob }
+    isProcessing: false, // Flag to prevent concurrent processing loops
+    
+    editingTemplateId: null
+};
+
+// ==========================================
+// 3. DOM ELEMENTS
+// ==========================================
+const els = {
+    video: document.getElementById('camera-feed'),
+    canvas: document.getElementById('capture-canvas'),
+    
+    // Visual Effects
+    flashOverlay: document.getElementById('flash-overlay'),
+    
+    // HUD
+    modeSlider: document.getElementById('mode-slider'),
+    modeTexts: document.querySelectorAll('.mode-text'),
+    
+    bulkToggle: document.getElementById('bulk-toggle'),
+    bulkIconArea: document.getElementById('bulk-icon-area'),
+    submitIconArea: document.getElementById('submit-icon-area'),
+    
+    shutterBtn: document.getElementById('shutter-btn'),
+    counterBadge: document.getElementById('counter-badge'),
+    resetBtn: document.getElementById('btn-reset-scan'),
+    
+    profileBtn: document.getElementById('profile-btn'),
+    
+    // Overlays
+    authOverlay: document.getElementById('view-auth'),
+    dashOverlay: document.getElementById('view-dashboard'),
+    resOverlay: document.getElementById('view-result'),
+    emailSettingsOverlay: document.getElementById('view-email-settings'),
+    tplEditorOverlay: document.getElementById('view-template-editor'),
+    
+    // Inputs
+    authTitle: document.getElementById('auth-title'),
+    emailInp: document.getElementById('inp-email'),
+    passInp: document.getElementById('inp-pass'),
+    authBtn: document.getElementById('btn-auth-action'),
+    authToggle: document.getElementById('btn-toggle-auth'),
+    authError: document.getElementById('auth-error'),
+    googleLoginBtn: document.getElementById('btn-google-login'),
+    
+    dashUserEmail: document.getElementById('dash-user-email'),
+    googleBtn: document.getElementById('btn-link-google'),
+    googleBtnText: document.getElementById('google-btn-text'),
+    exportBtn: document.getElementById('btn-export-excel'),
+    btnOpenEmail: document.getElementById('btn-open-email'),
+    
+    btnBackSettings: document.getElementById('btn-back-settings'),
+    emailToggle: document.getElementById('email-toggle'),
+    templatesList: document.getElementById('templates-list'),
+    btnCreateTpl: document.getElementById('btn-create-template'),
+    inpTplSubject: document.getElementById('tpl-subject'),
+    inpTplBody: document.getElementById('tpl-body'),
+    btnSaveTpl: document.getElementById('btn-save-template'),
+    
+    resFields: {
+        name: document.getElementById('res-name'),
+        company: document.getElementById('res-company'),
+        role: document.getElementById('res-role'),
+        category: document.getElementById('res-category'), // NEW FIELD
+        email: document.getElementById('res-email'),
+        phone: document.getElementById('res-phone'),
+        url: document.getElementById('res-url'),
+        address: document.getElementById('res-address'),
+        notes: document.getElementById('res-notes')
+    },
+    saveBtn: document.getElementById('btn-save-vcf'),
+    
+    // Alerts
+    spinner: document.getElementById('spinner'),
+    spinnerText: document.querySelector('#spinner p') || document.getElementById('spinner-text'),
+    modal: document.getElementById('generic-modal'),
+    mTitle: document.getElementById('modal-title'),
+    mDesc: document.getElementById('modal-desc'),
+    mConfirm: document.getElementById('modal-confirm'),
+    mCancel: document.getElementById('modal-cancel'),
+};
+
+const CFG = {
+    ANIM_DURATION: 0.4, 
+    FADE_DURATION: 1.0 
+};
+
+// ==========================================
+// 4. UI UPDATE LOGIC
+// ==========================================
+
+function updateHUD() {
+    // 1. Shutter Button Border (Yellow for "Waiting for Back")
+    if (state.mode === 'dual' && state.tempFront) {
+        els.shutterBtn.style.border = "4px solid #FFC107"; 
+    } else {
+        els.shutterBtn.style.border = "4px solid white";
+    }
+
+    // 2. Counter Badge (Server + Local Queues + In-Flight Uploads)
+    let totalPending = state.bulkCountServer + state.stitchQueue.length + state.uploadQueue.length + state.uploadingCount;
+    
+    // Fractional Logic: If Front is captured but Back isn't, represent as .5
+    let badgeText = totalPending;
+    if (state.tempFront) {
+        badgeText = totalPending > 0 ? `${totalPending}.5` : "0.5";
+    }
+
+    // 3. Counter Badge Visibility
+    if (totalPending > 0 || state.tempFront) {
+        els.counterBadge.innerText = badgeText;
+        els.counterBadge.classList.remove('hidden');
+    } else {
+        els.counterBadge.classList.add('hidden');
+    }
+
+    // 4. Left Control: Toggle vs Submit
+    // If we are mid-capture (tempFront exists), Disable/Grey-out Submit
+    if (state.tempFront) {
+        els.bulkToggle.classList.add('disabled');
+    } else {
+        els.bulkToggle.classList.remove('disabled');
+    }
+
+    if (totalPending > 0) {
+        els.bulkIconArea.classList.add('hidden');
+        els.submitIconArea.classList.remove('hidden');
+        els.bulkToggle.classList.remove('active'); 
+    } else {
+        els.bulkIconArea.classList.remove('hidden');
+        els.submitIconArea.classList.add('hidden');
+        els.bulkToggle.classList.toggle('active', state.isBulk);
+    }
+
+    // 5. Right Control: Reset / Cancel
+    if (state.tempFront || totalPending > 0) {
+        els.resetBtn.classList.remove('hidden');
+        
+        const label = els.resetBtn.querySelector('.label');
+        const icon = els.resetBtn.querySelector('i');
+        
+        if (state.tempFront) {
+            label.innerText = "Retake";
+            label.style.color = "#FFC107";
+            icon.style.color = "#FFC107";
+            icon.className = "fa-solid fa-rotate-left";
+        } else {
+            label.innerText = "Cancel";
+            label.style.color = "#ff4444";
+            icon.style.color = "#ff4444";
+            icon.className = "fa-solid fa-xmark";
+        }
+    } else {
+        els.resetBtn.classList.add('hidden');
+    }
+}
+
+// ==========================================
+// 5. ANIMATIONS (Dynamic & Non-Blocking)
+// ==========================================
+
+function triggerCaptureAnimation(blob) {
+    const url = URL.createObjectURL(blob);
+    
+    // Create NEW image element for every click to allow overlapping animations
+    const img = document.createElement('img');
+    img.src = url;
+    img.classList.add('flying-photo'); 
+    document.body.appendChild(img);
+
+    img.style.opacity = '1';
+    img.style.transform = 'scale(1) translate(0, 0)';
+    img.style.borderRadius = '0';
+
+    const flash = els.flashOverlay;
+    flash.classList.remove('hidden');
+    flash.style.opacity = '0.6';
+
+    void img.offsetWidth;
+
+    requestAnimationFrame(() => {
+        flash.style.opacity = '0';
+        img.style.transition = `transform ${CFG.ANIM_DURATION}s cubic-bezier(0.2, 1, 0.3, 1), border-radius ${CFG.ANIM_DURATION}s`;
+        img.style.transform = 'scale(0.15) translate(20px, -120px)'; // To Bottom Left
+        img.style.borderRadius = '10px';
+    });
+
+    setTimeout(() => {
+        flash.classList.add('hidden');
+    }, CFG.ANIM_DURATION * 1000);
+
+    setTimeout(() => {
+        img.style.transition = `opacity ${CFG.FADE_DURATION}s ease`;
+        img.style.opacity = '0';
+        setTimeout(() => {
+            img.remove();
+            URL.revokeObjectURL(url);
+        }, CFG.FADE_DURATION * 1000);
+    }, CFG.ANIM_DURATION * 1000);
+}
+
+// ==========================================
+// 6. EVENT LISTENERS
+// ==========================================
+function setupEventListeners() {
+    
+    // --- MODE SWITCH (Replaced Native Confirm) ---
+    els.modeTexts.forEach(el => {
+        el.addEventListener('click', () => {
+            const desiredMode = el.dataset.mode;
+            
+            // If active already, do nothing
+            if (el.classList.contains('active')) return;
+
+            const performSwitch = () => {
+                state.tempFront = null;
+                state.mode = desiredMode;
+                els.modeTexts.forEach(t => t.classList.remove('active'));
+                el.classList.add('active');
+                els.modeSlider.style.transform = state.mode === 'single' ? 'translateX(0)' : 'translateX(100%)';
+                updateHUD();
+            };
+
+            // If we have a partial scan, prompt the user
+            if (state.tempFront) {
+                showModal(
+                    "Discard Partial Scan?", 
+                    "Switching modes now will delete the front side of the card you just captured.", 
+                    () => {
+                        performSwitch();
+                        hideModal();
+                    }
+                );
+            } else {
+                performSwitch();
+            }
+        });
+    });
+
+    // --- BULK TOGGLE / SUBMIT ---
+    els.bulkToggle.addEventListener('click', async () => {
+        if (!await ensureLoggedIn()) return;
+        
+        // Safety: If disabled (mid-dual scan), do nothing
+        if (state.tempFront) return;
+
+        const totalPending = state.bulkCountServer + state.stitchQueue.length + state.uploadQueue.length + state.uploadingCount;
+        
+        if (totalPending > 0) {
+            // Submit Logic
+            attemptSubmitBulk();
+            return;
+        }
+
+        // --- NEW: VERIFY GOOGLE CONNECTION BEFORE ENABLING BULK ---
+        if (!state.isBulk) {
+            showSpinner("Verifying Connection...");
+            try {
+                const res = await fetch(`/api/auth/google/verify?token=${state.token}`);
+                if (handleGoogleError(res)) return; // Checks 403
+                
+                if (res.status === 400) {
+                    showAlert("Link Required", "Bulk Mode requires a linked Google Account. Please link it in the Dashboard.");
+                    return;
+                }
+                
+                if (!res.ok) throw new Error("Connection failed");
+            } catch (e) {
+                showAlert("Connection Error", "Could not verify Google permissions. Please check your internet or re-link your account.");
+                hideSpinner();
+                return; // Stop toggle
+            } finally {
+                hideSpinner();
+            }
+        }
+
+        // Toggle Logic
+        state.isBulk = !state.isBulk;
+        updateHUD();
+    });
+
+    // --- RESET / CANCEL ---
+    els.resetBtn.addEventListener('click', () => {
+        // Priority 1: Retake Dual Front (0.5 -> 0)
+        if (state.tempFront) {
+            state.tempFront = null;
+            updateHUD();
+            return;
+        }
+
+        // Priority 2: Cancel Bulk Session
+        const totalPending = state.bulkCountServer + state.stitchQueue.length + state.uploadQueue.length + state.uploadingCount;
+        if (totalPending > 0) {
+            showModal("Discard Session?", 
+                "Are you sure you want to discard all pending images? This cannot be undone.", 
+                async () => {
+                    hideModal(); 
+                    showSpinner("Cancelling..."); 
+                    state.stitchQueue = [];
+                    state.uploadQueue = [];
+                    state.uploadingCount = 0; 
+                    await cancelBulkSession();
+                    hideSpinner();
+                }
+            );
+        }
+    });
+
+    // --- SHUTTER ---
+    els.shutterBtn.addEventListener('click', async () => {
+        if (!await ensureLoggedIn()) return;
+        els.shutterBtn.style.transform = "scale(0.9)";
+        setTimeout(() => els.shutterBtn.style.transform = "scale(1)", 150);
+        handleShutterPress();
+    });
+
+    // --- AUTH & OVERLAYS ---
+    els.profileBtn.addEventListener('click', async () => {
+        if (state.userEmail) { if(await verifyToken()) openOverlay(els.dashOverlay); } 
+        else openOverlay(els.authOverlay);
+    });
+
+    document.querySelectorAll('.close-overlay').forEach(btn => {
+        btn.addEventListener('click', (e) => closeOverlay(e.target.closest('.overlay')));
+    });
+
+    els.authToggle.addEventListener('click', () => {
+        state.isLoginView = !state.isLoginView;
+        els.authTitle.innerText = state.isLoginView ? "Login" : "Sign Up";
+        els.authBtn.innerText = state.isLoginView ? "Login" : "Sign Up";
+        els.authToggle.innerText = state.isLoginView ? "Create an account" : "Login";
+    });
+
+    els.authBtn.addEventListener('click', handleAuthSubmit);
+
+    // GOOGLE AUTH HANDLERS
+    if(els.googleLoginBtn) {
+        els.googleLoginBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetch('/api/auth/google/login');
+                const data = await res.json();
+                window.location.href = data.auth_url;
+            } catch(e) { 
+                showAlert("Network Error", "Unable to reach Google Login. Please check your internet connection."); 
+            }
+        });
+    }
+
+    els.googleBtn.addEventListener('click', async () => {
+        try {
+            const res = await fetch(`/api/auth/google/link?token=${state.token}`);
+            const data = await res.json();
+            window.location.href = data.auth_url;
+        } catch(e) { 
+            showAlert("Network Error", "Unable to connect. Please check your internet connection."); 
+        }
+    });
+
+    // DASHBOARD
+    els.exportBtn.addEventListener('click', async () => {
+        showSpinner("Exporting...");
+        try {
+            const res = await fetch(`/api/contacts/export?token=${state.token}`);
+            if (handleGoogleError(res)) return; // Check for 403
+            
+            if (res.status === 410) { 
+                showAlert("File Not Found", "The 'DigiCard_Contacts' sheet was deleted or moved from your Google Drive."); 
+                return; 
+            }
+            if(!res.ok) throw new Error("Server error during export.");
+            
+            const blob = await res.blob();
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = "DigiCard_Contacts.xlsx"; document.body.appendChild(a); a.click(); a.remove();
+        } catch (e) { 
+            showAlert("Export Failed", "We couldn't download your contacts.\nDetails: " + friendlyError(e)); 
+        } finally { hideSpinner(); }
+    });
+
+    document.getElementById('btn-logout').addEventListener('click', () => {
+        showModal("Sign Out?", "You will need to sign in again to access your saved templates.", async () => {
+            await fetch(`/api/logout?token=${state.token}`, {method:'POST'});
+            localStorage.removeItem('access_token');
+            state.token = null; 
+            state.userEmail = null;
+            updateProfileIcon(); 
+            closeOverlay(els.dashOverlay); 
+            hideModal();
+            stopCamera(); // STOP CAMERA ON LOGOUT
+            openOverlay(els.authOverlay); // Show Auth Screen
+        });
+    });
+
+    // EMAIL SETTINGS
+    if(els.btnOpenEmail) els.btnOpenEmail.addEventListener('click', openEmailSettings);
+    els.btnBackSettings.addEventListener('click', () => {
+        closeOverlay(els.emailSettingsOverlay);
+        openOverlay(els.dashOverlay);
+    });
+    
+    // Toggle Email Fix
+    els.emailToggle.addEventListener('click', async (e) => {
+        const desiredState = e.target.checked; 
+        e.preventDefault(); 
+        showSpinner("Saving Settings...");
+        try {
+            const res = await fetch(`/api/email/toggle?token=${state.token}&enabled=${desiredState}`, { method: 'POST' });
+            if (handleGoogleError(res)) return;
+            
+            if (!res.ok) {
+                const errData = await res.json();
+                if (errData.detail && errData.detail.includes("active templates")) {
+                    throw new Error("You must have at least one Active template before enabling Auto-Email.");
+                }
+                throw new Error("Failed to save setting.");
+            }
+            
+            els.emailToggle.checked = desiredState;
+        } catch(err) { 
+            showAlert("Settings Error", err.message); 
+        } finally { hideSpinner(); }
+    });
+
+    els.btnCreateTpl.addEventListener('click', () => {
+        state.editingTemplateId = null;
+        els.inpTplSubject.value = ""; els.inpTplBody.value = "Hi [Name],\n\n...";
+        document.querySelector('#view-template-editor h2').innerText = "New Template";
+        openOverlay(els.tplEditorOverlay);
+    });
+    els.btnSaveTpl.addEventListener('click', saveTemplate);
+
+    // RESULT
+    els.saveBtn.addEventListener('click', generateVCF);
+    els.mCancel.addEventListener('click', hideModal);
+}
+
+// ==========================================
+// 7. CAPTURE LOGIC (PIPELINE)
+// ==========================================
+
+async function handleShutterPress() {
+    const blob = await captureFrame();
+    triggerCaptureAnimation(blob);
+
+    // --- DUAL MODE ---
+    if (state.mode === 'dual') {
+        if (!state.tempFront) {
+            // STEP 1: Front
+            state.tempFront = blob;
+            updateHUD(); 
+        } else {
+            // STEP 2: Back -> Merge
+            const front = state.tempFront;
+            state.tempFront = null; // Reset immediately
+            
+            // Logic Fix: Only go to Bulk Queue if BULK MODE is active
+            if (state.isBulk) {
+                state.stitchQueue.push({ front, back: blob });
+                updateHUD();
+                processQueues(); // Background
+            } else {
+                // Not Bulk: Process Single Dual-Sided Scan
+                const merged = await stitchImages(front, blob);
+                
+                setTimeout(() => {
+                    uploadAndProcessSingle(merged);
+                }, CFG.ANIM_DURATION * 500);
+            }
+        }
+    } 
+    // --- SINGLE MODE ---
+    else {
+        // If Bulk is active OR we have pending items -> Add to Upload Queue
+        const totalPending = state.bulkCountServer + state.stitchQueue.length + state.uploadQueue.length + state.uploadingCount;
+        
+        if (state.isBulk || totalPending > 0) {
+            state.uploadQueue.push({ blob });
+            state.isBulk = true;
+            
+            updateHUD();
+            processQueues(); 
+        } else {
+            // Pure Single Mode (Immediate View)
+            setTimeout(() => {
+                uploadAndProcessSingle(blob);
+            }, CFG.ANIM_DURATION * 500);
+        }
+    }
+}
+
+// ==========================================
+// 8. BACKGROUND PROCESSOR
+// ==========================================
+
+async function processQueues() {
+    if (state.isProcessing) return; 
+    state.isProcessing = true;
+
+    try {
+        while (state.stitchQueue.length > 0 || state.uploadQueue.length > 0) {
+            
+            // PRIORITY 1: Stitching
+            if (state.stitchQueue.length > 0) {
+                const pair = state.stitchQueue.shift(); 
+                try {
+                    const mergedBlob = await stitchImages(pair.front, pair.back);
+                    state.uploadQueue.push({ blob: mergedBlob }); 
+                    updateHUD();
+                } catch (e) {
+                    console.error("Stitch failed", e);
+                }
+                continue; 
+            }
+
+            // PRIORITY 2: Uploading
+            if (state.uploadQueue.length > 0) {
+                const item = state.uploadQueue.shift();
+                state.uploadingCount++;
+                updateHUD();
+
+                try {
+                    await uploadToStage(item.blob);
+                } catch (e) {
+                    console.error("Upload failed", e);
+                    // If permissions revoked, stop queue
+                    if (e.message.includes('403')) {
+                        state.uploadQueue.unshift(item); 
+                        state.isProcessing = false;
+                        return;
+                    }
+                } finally {
+                    state.uploadingCount--;
+                    updateHUD(); 
+                }
+            }
+        }
+    } finally {
+        state.isProcessing = false;
+        updateHUD();
+    }
+}
+
+async function uploadToStage(blob) {
+    const fd = new FormData();
+    fd.append('file', blob, "bulk.jpg");
+    
+    // NOTE: If fetch fails due to network, it throws.
+    const res = await fetch(`/api/scan?token=${state.token}&bulk_stage=true`, { 
+        method: 'POST', body: fd 
+    });
+    
+    if (res.status === 403) {
+        handleGoogleError(res);
+        throw new Error("403 Forbidden");
+    }
+    
+    if (!res.ok) throw new Error("Staging failed");
+    
+    // Handle JSON parsing specifically
+    try {
+        const data = await res.json();
+        state.bulkCountServer = data.count;
+    } catch (e) {
+        throw new Error("Server response invalid");
+    }
+}
+
+// SINGLE SCAN LOGIC (Blocking UI)
+async function uploadAndProcessSingle(blob) {
+    showSpinner("Processing...");
+    try {
+        const fd = new FormData();
+        fd.append('file', blob, "scan.jpg");
+
+        const res = await fetch(`/api/scan?token=${state.token}`, { method: 'POST', body: fd });
+
+        if (res.status === 401) throw new Error("Auth failed");
+        if (!res.ok) {
+            if(res.status === 500) throw new Error("Server Error");
+            throw new Error("Scan failed");
+        }
+
+        let data;
+        try {
+            data = await res.json();
+        } catch(jsonErr) {
+            throw new Error("Invalid response from server. Please try again.");
+        }
+
+        populateResult(data);
+        openOverlay(els.resOverlay);
+
+    } catch (e) {
+        if(e.message === "Auth failed") {
+            openOverlay(els.authOverlay);
+        } else {
+            // Humanized Error
+            let msg = friendlyError(e);
+            showAlert("Scan Failed", msg);
+        }
+    } finally {
+        hideSpinner();
+        state.tempFront = null;
+        updateHUD();
+    }
+}
+
+// ==========================================
+// 9. SUBMIT & CANCEL LOGIC
+// ==========================================
+
+async function attemptSubmitBulk() {
+    if (state.stitchQueue.length > 0 || state.uploadQueue.length > 0 || state.uploadingCount > 0) {
+        
+        showSpinner("Syncing items...");
+        
+        const check = setInterval(() => {
+            const pending = state.stitchQueue.length + state.uploadQueue.length + state.uploadingCount;
+            
+            if(els.spinnerText) els.spinnerText.innerText = `Syncing ${pending} items...`;
+            
+            if (!state.isProcessing && (state.stitchQueue.length > 0 || state.uploadQueue.length > 0)) {
+                processQueues();
+            }
+
+            if (pending === 0) {
+                clearInterval(check);
+                finalizeSubmit();
+            }
+        }, 500);
+        
+    } else {
+        finalizeSubmit();
+    }
+}
+
+async function finalizeSubmit() {
+    showSpinner("Submitting Batch...");
+    try {
+        const res = await fetch(`/api/bulk/submit?token=${state.token}`, { method: 'POST' });
+        if (handleGoogleError(res)) return;
+        if(!res.ok) throw new Error("Submit failed");
+        
+        const data = await res.json();
+        state.bulkCountServer = 0; state.stitchQueue = []; state.uploadQueue = []; state.uploadingCount = 0; state.isBulk = false;
+        
+        hideSpinner();
+        showAlert("Batch Submitted", `Success! ${data.count} cards are being processed. They will appear in your Google Sheet shortly.`);
+        updateHUD();
+        
+    } catch(e) {
+        hideSpinner();
+        showAlert("Submit Failed", "We couldn't submit your batch. " + friendlyError(e));
+    }
+}
+
+async function cancelBulkSession() {
+    try {
+        const res = await fetch(`/api/bulk/cancel?token=${state.token}`, { method: 'POST' });
+        if (handleGoogleError(res)) return;
+        state.bulkCountServer = 0;
+        state.uploadingCount = 0;
+    } catch(e) {
+        showAlert("Error", "Could not clear session. " + friendlyError(e));
+    } finally {
+        updateHUD();
+    }
+}
+
+// ==========================================
+// 10. SESSION & RECOVERY
+// ==========================================
+
+async function checkSessionAndRecovery() {
+    // A. Not Logged In -> Show Auth, Don't Init Camera
+    if (!state.token) {
+        openOverlay(els.authOverlay);
+        return;
+    }
+    
+    try {
+        // B. Logged In -> Verify Token
+        const res = await fetch(`/api/me?token=${state.token}`);
+        if (!res.ok) throw new Error();
+        const user = await res.json();
+        
+        state.userEmail = user.email;
+        state.isGoogleConnected = user.google_connected;
+        
+        updateProfileIcon();
+        updateDashboardUI();
+        if(els.dashUserEmail) els.dashUserEmail.innerText = state.userEmail;
+        
+        // C. Init Camera Only After Success
+        initCamera();
+
+        // D. Recover Bulk State
+        if (state.isGoogleConnected) {
+            const bulkRes = await fetch(`/api/bulk/check?token=${state.token}`);
+            if (bulkRes.status === 403) {
+                state.isGoogleConnected = false;
+                updateDashboardUI();
+                return;
+            }
+            const bulkData = await bulkRes.json();
+            if (bulkData.count > 0) {
+                state.bulkCountServer = bulkData.count;
+                state.isBulk = true; 
+                updateHUD();
+                showModal("Pending Uploads", 
+                    `We found ${bulkData.count} scanned cards from a previous session. Would you like to submit them now?`, 
+                    () => { attemptSubmitBulk(); hideModal(); }
+                );
+            }
+        }
+
+    } catch {
+        // Token Invalid -> Reset and Show Auth
+        state.token = null;
+        state.userEmail = null;
+        localStorage.removeItem('access_token');
+        updateProfileIcon();
+        openOverlay(els.authOverlay);
+    }
+}
+
+// ==========================================
+// 11. IMAGE HELPERS
+// ==========================================
+
+async function initCamera() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { 
+                facingMode: 'environment', 
+                width: { ideal: 1920 },
+                height: { ideal: 1080 }
+            }
+        });
+        els.video.srcObject = stream;
+    } catch (e) {
+        try {
+             const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+             els.video.srcObject = stream;
+        } catch(err2) {
+            console.error("Camera failed", err2);
+        }
+    }
+}
+
+function stopCamera() {
+    if (els.video.srcObject) {
+        els.video.srcObject.getTracks().forEach(track => track.stop());
+        els.video.srcObject = null;
+    }
+}
+
+function captureFrame() {
+    const ctx = els.canvas.getContext('2d');
+    els.canvas.width = els.video.videoWidth;
+    els.canvas.height = els.video.videoHeight;
+    ctx.drawImage(els.video, 0, 0);
+    return new Promise(resolve => els.canvas.toBlob(resolve, 'image/jpeg', 0.9));
+}
+
+async function stitchImages(blobFront, blobBack) {
+    const loadImg = (b) => new Promise(res => { 
+        const i = new Image(); 
+        i.onload = () => res(i); 
+        i.src = URL.createObjectURL(b); 
+    });
+    
+    const [img1, img2] = await Promise.all([loadImg(blobFront), loadImg(blobBack)]);
+    
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(img1.width, img2.width);
+    canvas.height = img1.height + img2.height;
+    
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img1, 0, 0);
+    ctx.drawImage(img2, 0, img1.height);
+    
+    return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+}
+
+// ==========================================
+// 12. GENERAL HELPERS
+// ==========================================
+
+async function ensureLoggedIn() {
+    if (state.token && await verifyToken()) return true;
+    openOverlay(els.authOverlay);
+    return false;
+}
+
+async function verifyToken() { return !!state.token; }
+
+function updateDashboardUI() {
+    if (state.isGoogleConnected) {
+        els.googleBtn.style.background = "#4CAF50";
+        els.googleBtn.style.color = "white";
+        els.googleBtnText.innerText = "Manage Connection";
+        els.googleBtn.disabled = false;
+    } else {
+        els.googleBtn.style.background = "#333";
+        els.googleBtnText.innerText = "Link Google Account";
+        els.googleBtn.disabled = false;
+    }
+}
+
+function updateProfileIcon() {
+    if (state.userEmail) {
+        els.profileBtn.innerHTML = '<i class="fa-solid fa-user-check" style="color: #4CAF50;"></i>';
+    } else {
+        els.profileBtn.innerHTML = '<i class="fa-solid fa-user"></i>';
+    }
+}
+
+/**
+ * HUMAN READABLE ERROR MESSAGES
+ * Converts technical exceptions into user-friendly text.
+ */
+function friendlyError(e) {
+    const msg = e.message || "";
+    if (msg.includes("Failed to fetch") || msg.includes("Network")) return "No internet connection.";
+    if (msg.includes("JSON") || msg.includes("SyntaxError")) return "Server response was invalid. Please try again.";
+    if (msg.includes("500")) return "Our server encountered a hiccup.";
+    if (msg.includes("403")) return "Permission denied by Google.";
+    if (msg.includes("401")) return "Session expired.";
+    return msg; // Fallback
+}
+
+// GLOBAL ERROR HANDLER FOR 403 (Revoked Permissions)
+function handleGoogleError(res) {
+    if (res.status === 403) {
+        hideSpinner();
+        state.isGoogleConnected = false;
+        updateDashboardUI();
+        showModal(
+            "Permissions Revoked", 
+            "Google permissions are missing or expired. Please re-link your account to continue.", 
+            () => {
+                hideModal();
+                // Trigger link flow
+                els.googleBtn.click();
+            }
+        );
+        return true;
+    }
+    return false;
+}
+
+async function handleAuthSubmit() {
+    const email = els.emailInp.value;
+    const password = els.passInp.value;
+    
+    if (!email || !password) {
+        els.authError.innerText = "Please fill in both email and password.";
+        return;
+    }
+    els.authBtn.innerText = "Processing...";
+    els.authError.innerText = "";
+
+    try {
+        if (state.isLoginView) {
+            const statusRes = await fetch('/api/check-status', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({email, password})
+            });
+            
+            if (statusRes.status === 401) {
+                throw new Error("Incorrect email or password.");
+            }
+            if (!statusRes.ok) throw new Error("Connection failed.");
+            
+            const res = await fetch('/api/login', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({email, password})
+            });
+            if (!res.ok) throw new Error("Login failed. Please try again.");
+            
+            const data = await res.json();
+            state.token = data.access_token;
+            localStorage.setItem('access_token', state.token);
+            
+            await checkSessionAndRecovery(); 
+            closeOverlay(els.authOverlay);
+            els.emailInp.value = ""; els.passInp.value = "";
+
+        } else {
+            const res = await fetch('/api/register', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({email, password})
+            });
+            if (res.status === 400) throw new Error("This email is already registered.");
+            if (!res.ok) throw new Error("Registration failed.");
+            
+            showAlert("Welcome", "Account created successfully! Please login.");
+            els.authToggle.click(); 
+        }
+    } catch (e) {
+        els.authError.innerText = e.message;
+    } finally {
+        els.authBtn.innerText = state.isLoginView ? "Login" : "Sign Up";
+    }
+}
+
+function populateResult(data) {
+    const info = data.structured || {};
+    const safeJoin = (arr) => Array.isArray(arr) ? arr.join('\n') : (arr || "");
+
+    els.resFields.name.value = safeJoin(info.fn);
+    els.resFields.company.value = info.org || "";
+    els.resFields.role.value = info.title || "";
+    // Populate new category field
+    els.resFields.category.value = safeJoin(info.cat) || ""; 
+    els.resFields.email.value = safeJoin(info.email);
+    els.resFields.phone.value = safeJoin(info.tel);
+    els.resFields.url.value = safeJoin(info.url);
+    els.resFields.address.value = safeJoin(info.adr);
+    els.resFields.notes.value = info.notes || "";
+    
+    if(!els.resFields.name.value && data.raw_text) {
+        els.resFields.notes.value = "RAW TEXT:\n" + data.raw_text;
+    }
+}
+
+async function generateVCF() {
+    const split = (val) => val.value.split('\n').map(s => s.trim()).filter(Boolean);
+    const splitComma = (val) => val.value.split(',').map(s => s.trim()).filter(Boolean);
+
+    const f = els.resFields;
+    
+    const contactData = {
+        fn: split(f.name), org: f.company.value.trim(), title: f.role.value.trim(),
+        tel: split(f.phone), email: split(f.email), url: split(f.url),
+        adr: split(f.address), 
+        cat: splitComma(f.category), // New Field
+        notes: f.notes.value.trim()
+    };
+
+    if (state.token && state.isGoogleConnected) {
+        els.saveBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving...';
+        try {
+            const response = await fetch(`/api/contacts/save?token=${state.token}`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(contactData)
+            });
+            if (handleGoogleError(response)) return;
+            const data = await response.json();
+            showAlert("Contact Saved", data.detail); 
+        } catch (e) {
+            console.error(e);
+            showAlert("Cloud Save Failed", "We couldn't save to Google, but you can still download the VCF.");
+        } finally {
+            els.saveBtn.innerHTML = '<i class="fa-solid fa-download"></i> Save Contact';
+        }
+    } else if (!state.isGoogleConnected) {
+         // Silent proceed if not connected, just download VCF
+    }
+
+    const primaryName = contactData.fn[0] || "Unknown";
+    let vcf = ["BEGIN:VCARD", "VERSION:3.0", `FN:${primaryName}`];
+    contactData.tel.forEach(p => vcf.push(`TEL;TYPE=CELL:${p}`));
+    contactData.email.forEach(e => vcf.push(`EMAIL;TYPE=WORK:${e}`));
+    
+    // Add CATEGORIES to VCF
+    if (contactData.cat.length > 0) {
+        vcf.push(`CATEGORIES:${contactData.cat.join(",")}`);
+    }
+
+    vcf.push("END:VCARD");
+
+    const blob = new Blob([vcf.join("\n")], { type: "text/vcard" });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `${primaryName}.vcf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    
+    closeOverlay(els.resOverlay);
+}
+
+async function openEmailSettings() {
+    showSpinner("Loading...");
+    try {
+        const res = await fetch(`/api/email/settings?token=${state.token}`);
+        if (handleGoogleError(res)) return;
+        if (res.status === 400) { 
+            showAlert("Feature Locked", "Please link your Google Account in the Dashboard to use email features."); 
+            return; 
+        }
+        const data = await res.json();
+        
+        els.emailToggle.checked = data.enabled;
+        els.btnCreateTpl.innerText = `Create New Template (${data.count}/5)`;
+        els.btnCreateTpl.disabled = data.count >= 5;
+        
+        renderTemplates(data.templates);
+        closeOverlay(els.dashOverlay);
+        openOverlay(els.emailSettingsOverlay);
+    } catch(e) {
+        showAlert("Error", friendlyError(e));
+    } finally {
+        hideSpinner();
+    }
+}
+
+function renderTemplates(templates) {
+    els.templatesList.innerHTML = "";
+    if(templates.length === 0) {
+        els.templatesList.innerHTML = "<p style='text-align:center; padding:20px; color:#666;'>No templates yet.</p>";
+        return;
+    }
+    
+    templates.forEach(t => {
+        const isActive = t.active === 'TRUE';
+        const div = document.createElement('div');
+        div.className = `template-card ${isActive ? 'active' : ''}`;
+        div.innerHTML = `
+            <div class="template-header"><h4>${t.subject}</h4><span class="status-indicator">${isActive ? 'ACTIVE' : 'INACTIVE'}</span></div>
+            <p>${t.body}</p>
+            <div class="template-actions">
+                <button class="action-btn" onclick="window.openEditMode('${t.row_id}', '${escapeHtml(t.subject)}', '${escapeHtml(t.body)}')">Edit</button>
+                <button class="action-btn btn-activate" onclick="window.toggleTemplateActive(${t.row_id}, ${!isActive})">${isActive ? 'Deactivate' : 'Set Active'}</button>
+            </div>
+        `;
+        div.addEventListener('click', (e) => { if(e.target.tagName !== 'BUTTON') div.classList.toggle('expanded'); });
+        els.templatesList.appendChild(div);
+    });
+}
+
+window.openEditMode = function(rowId, subject, body) {
+    state.editingTemplateId = rowId;
+    els.inpTplSubject.value = subject;
+    els.inpTplBody.value = body.replace(/\\n/g, '\n');
+    document.querySelector('#view-template-editor h2').innerText = "Edit Template";
+    openOverlay(els.tplEditorOverlay);
+}
+
+window.toggleTemplateActive = async function(rowId, shouldBeActive) {
+    showSpinner("Updating...");
+    try {
+        const res = await fetch(`/api/email/templates/${rowId}/activate?token=${state.token}&active=${shouldBeActive}`, {method:'POST'});
+        if (handleGoogleError(res)) return;
+        openEmailSettings();
+    } catch(e) {
+        showAlert("Update Failed", "Could not update template status. " + friendlyError(e));
+    } finally {
+        hideSpinner();
+    }
+}
+
+async function saveTemplate() {
+    const subject = els.inpTplSubject.value;
+    const body = els.inpTplBody.value;
+    if(!subject || !body) {
+        showAlert("Missing Info", "Please provide both a subject and body for the template.");
+        return;
+    }
+    
+    els.btnSaveTpl.innerText = "Saving...";
+    try {
+        let url = `/api/email/templates?token=${state.token}`;
+        let method = 'POST';
+        if (state.editingTemplateId) {
+            url = `/api/email/templates/${state.editingTemplateId}?token=${state.token}`;
+            method = 'PUT';
+        }
+        const res = await fetch(url, {
+            method: method, headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({subject, body})
+        });
+        if (handleGoogleError(res)) return;
+        
+        if(!res.ok) {
+            const txt = await res.text();
+            throw new Error(txt);
+        }
+        closeOverlay(els.tplEditorOverlay);
+        openEmailSettings();
+    } catch(e) {
+        showAlert("Save Failed", "Could not save template. " + friendlyError(e));
+    } finally {
+        els.btnSaveTpl.innerText = "Save Template";
+    }
+}
+
+function escapeHtml(text) { return text.replace(/'/g, "&apos;").replace(/"/g, "&quot;").replace(/\n/g, "\\n"); }
+
+function openOverlay(el) { el.classList.add('visible'); }
+function closeOverlay(el) { el.classList.remove('visible'); }
+function showSpinner(t) { if(els.spinnerText) els.spinnerText.innerText = t; els.spinner.classList.remove('hidden'); }
+function hideSpinner() { els.spinner.classList.add('hidden'); }
+
+// ==========================================
+// 13. MODAL SYSTEM
+// ==========================================
+
+function showModal(title, desc, onConfirm) {
+    els.mTitle.innerText = title;
+    els.mDesc.innerText = desc;
+    els.modal.classList.remove('hidden');
+    
+    // Ensure Cancel is visible for Confirm style modals
+    els.mCancel.classList.remove('hidden');
+    
+    // Reset Confirm Button state
+    const newConfirm = els.mConfirm.cloneNode(true);
+    newConfirm.innerText = "Confirm";
+    els.mConfirm.parentNode.replaceChild(newConfirm, els.mConfirm);
+    els.mConfirm = newConfirm;
+    
+    els.mConfirm.addEventListener('click', onConfirm);
+}
+
+function showAlert(title, desc) {
+    els.mTitle.innerText = title;
+    els.mDesc.innerText = desc;
+    els.modal.classList.remove('hidden');
+    
+    // Hide Cancel for Alert style modals
+    els.mCancel.classList.add('hidden');
+    
+    // Set Confirm Button to 'OK' and just hide modal on click
+    const newConfirm = els.mConfirm.cloneNode(true);
+    newConfirm.innerText = "OK";
+    els.mConfirm.parentNode.replaceChild(newConfirm, els.mConfirm);
+    els.mConfirm = newConfirm;
+    
+    els.mConfirm.addEventListener('click', hideModal);
+}
+
+function hideModal() { els.modal.classList.add('hidden'); }
+--------------------
+END OF FILE: frontend\app.js
+
+
+START OF FILE: frontend\index.html
+--------------------
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>DigiCard</title>
+    
+    <!-- App Capabilities -->
+    <meta name="theme-color" content="#000000">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+    <!-- Icons & Styles -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+    <!-- LAYER 1: Camera Feed -->
+    <video id="camera-feed" autoplay playsinline muted></video>
+    <!-- Hidden Canvas for Image Capture -->
+    <canvas id="capture-canvas" style="display:none;"></canvas>
+
+    <!-- LAYER 1.5: Visual Effects -->
+    <div id="flash-overlay" class="hidden"></div>
+    <!-- Note: Flying photos are injected dynamically via JS -->
+
+    <!-- LAYER 2: HUD (Heads Up Display) -->
+    <div id="app-hud">
+        
+        <!-- Top Bar -->
+        <div class="hud-top">
+            <div class="spacer"></div>
+
+            <!-- Profile / Auth Trigger -->
+            <button id="profile-btn" class="icon-btn">
+                <i class="fa-solid fa-user"></i>
+            </button>
+        </div>
+
+        <!-- Bottom Controls -->
+        <div class="hud-bottom">
+            
+            <!-- Mode Switcher -->
+            <div class="mode-switcher">
+                <div id="mode-slider" class="slider"></div>
+                <div class="mode-text active" data-mode="single">Single</div>
+                <div class="mode-text" data-mode="dual">Dual</div>
+            </div>
+
+            <!-- Shutter Row -->
+            <div class="shutter-area">
+                
+                <!-- Left: Bulk Toggle / Submit Button -->
+                <div id="bulk-toggle" class="control-side">
+                    <!-- State A: Toggle Bulk Mode -->
+                    <div id="bulk-icon-area">
+                        <span class="label">Bulk</span>
+                        <div class="dot"></div>
+                    </div>
+                    <!-- State B: Submit Queue -->
+                    <div id="submit-icon-area" class="hidden">
+                        <i class="fa-solid fa-cloud-arrow-up" style="font-size:24px; color:#4CAF50; margin-bottom:4px;"></i>
+                        <span class="label" style="color:#4CAF50;">Submit</span>
+                    </div>
+                </div>
+
+                <!-- Center: Shutter -->
+                <button id="shutter-btn">
+                    <!-- Counter Badge (Hidden by default) -->
+                    <div id="counter-badge" class="hidden">0</div>
+                </button>
+
+                <!-- Right: Reset / Cancel (Hidden by default) -->
+                <div id="btn-reset-scan" class="control-side hidden">
+                    <i class="fa-solid fa-xmark" style="font-size:24px; color:#ff4444; margin-bottom:4px;"></i>
+                    <span class="label" style="color:#ff4444;">Cancel</span>
+                </div>
+                
+            </div>
+        </div>
+    </div>
+
+    <!-- LAYER 3: Overlays (Modals) -->
+
+    <!-- A. Auth Overlay -->
+    <div id="view-auth" class="overlay">
+        <div class="overlay-header">
+            <h2 id="auth-title">Login</h2>
+            <button class="close-overlay"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="overlay-body scrollable center-content">
+            <div class="auth-box">
+                <button id="btn-google-login" class="google-btn">
+                    <i class="fa-brands fa-google"></i> Continue with Google
+                </button>
+
+                <div class="divider">
+                    <span>OR</span>
+                </div>
+                <input type="email" id="inp-email" placeholder="Email" autocomplete="email">
+                <input type="password" id="inp-pass" placeholder="Password">
+                <button id="btn-auth-action" class="primary-btn">Login</button>
+                <p id="btn-toggle-auth" class="link-text">Create an account</p>
+                <p id="auth-error" class="error-text"></p>
+            </div>
+        </div>
+    </div>
+
+    <!-- B. Dashboard Overlay -->
+    <div id="view-dashboard" class="overlay">
+        <div class="overlay-header">
+            <h2>Dashboard</h2>
+            <button class="close-overlay"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="overlay-body scrollable">
+            <!-- User Identity Section -->
+            <div class="user-identity-section">
+                <div class="user-avatar">
+                    <i class="fa-solid fa-user"></i>
+                </div>
+                <div class="user-details">
+                    <span class="label">Logged in as</span>
+                    <h3 id="dash-user-email">Guest</h3>
+                </div>
+            </div>
+            
+            <!-- Google Link Status -->
+            <div id="google-status-area" style="padding: 20px; text-align: center; border-bottom: 1px solid #333;">
+                <p style="color:#888; margin-bottom: 10px; font-size: 14px;">Google Integration</p>
+                <button id="btn-link-google" class="secondary-btn" style="display:flex; align-items:center; justify-content:center; gap:10px;">
+                    <i class="fa-brands fa-google"></i> <span id="google-btn-text">Link Google Account</span>
+                </button>
+            </div>
+
+            <div class="menu-list">
+                <button class="menu-item" id="btn-open-email">
+                    <i class="fa-solid fa-envelope"></i> Email Settings
+                </button>
+                <button class="menu-item" id="btn-export-excel">
+                    <i class="fa-solid fa-file-excel"></i> Export All Contacts (XLSX)
+                </button>
+                <button class="menu-item destructive" id="btn-logout">
+                    <i class="fa-solid fa-right-from-bracket"></i> Log Out
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- C. Result / Edit Contact Overlay -->
+    <div id="view-result" class="overlay">
+        <div class="overlay-header">
+            <h2>New Contact</h2>
+            <button class="close-overlay"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        
+        <div class="overlay-body scrollable">
+            <div class="form-group">
+                <label>Name</label>
+                <textarea id="res-name" rows="1"></textarea>
+            </div>
+            <div class="form-group">
+                <label>Company</label>
+                <input type="text" id="res-company">
+            </div>
+            <div class="form-group">
+                <label>Business Category</label>
+                <input type="text" id="res-category" placeholder="e.g. Plumbing, Legal">
+            </div>
+            <div class="form-group">
+                <label>Job Title</label>
+                <input type="text" id="res-role">
+            </div>
+            <div class="form-group">
+                <label>Emails</label>
+                <textarea id="res-email" rows="2"></textarea>
+            </div>
+            <div class="form-group">
+                <label>Phone Numbers</label>
+                <textarea id="res-phone" rows="2"></textarea>
+            </div>
+            <div class="form-group">
+                <label>Websites</label>
+                <textarea id="res-url" rows="2"></textarea>
+            </div>
+            <div class="form-group">
+                <label>Addresses</label>
+                <textarea id="res-address" rows="3"></textarea>
+            </div>
+            <div class="form-group">
+                <label>AI Notes</label>
+                <textarea id="res-notes" rows="4"></textarea>
+            </div>
+        </div>
+
+        <div class="overlay-footer">
+            <button id="btn-save-vcf" class="primary-btn save-btn">
+                <i class="fa-solid fa-download"></i> Save Contact
+            </button>
+        </div>
+    </div>
+
+
+    <!-- D. Email Settings Overlay -->
+    <div id="view-email-settings" class="overlay">
+        <div class="overlay-header">
+            <button class="icon-btn-text" id="btn-back-settings">
+                <i class="fa-solid fa-arrow-left"></i> Back
+            </button>
+            
+            <div class="toggle-container">
+                <span style="font-size:12px; font-weight:600; margin-right:8px;">AUTO EMAIL</span>
+                <label class="switch">
+                    <input type="checkbox" id="email-toggle">
+                    <span class="slider round"></span>
+                </label>
+            </div>
+        </div>
+        
+        <div class="overlay-body scrollable">
+            <div class="settings-intro">
+                <p>Automatically send an intro email to new contacts.</p>
+            </div>
+            
+            <div id="templates-list" class="templates-list">
+                <!-- Templates injected here via JS -->
+            </div>
+            
+            <div style="height: 80px;"></div>
+        </div>
+
+        <div class="overlay-footer fixed-bottom">
+            <button id="btn-create-template" class="primary-btn">
+                Create New Template (0/5)
+            </button>
+        </div>
+    </div>
+
+    <!-- E. Create Template Overlay -->
+    <div id="view-template-editor" class="overlay">
+        <div class="overlay-header">
+            <h2>New Template</h2>
+            <button class="close-overlay"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="overlay-body scrollable">
+            <div class="form-group">
+                <label>Subject</label>
+                <input type="text" id="tpl-subject" placeholder="e.g. Nice meeting you!">
+            </div>
+            <div class="form-group">
+                <label>Body</label>
+                <p style="font-size:11px; color:#666; margin-bottom:5px;">AI will personalize [Name] and [Company]</p>
+                <textarea id="tpl-body" rows="12" placeholder="Hi [Name], great connecting with you..."></textarea>
+            </div>
+        </div>
+        <div class="overlay-footer">
+            <button id="btn-save-template" class="primary-btn">Save Template</button>
+        </div>
+    </div>
+
+    <!-- LAYER 4: Alerts & Spinners -->
+    
+    <!-- Spinner -->
+    <div id="spinner" class="modal-backdrop hidden">
+        <div class="spinner-box">
+            <i class="fa-solid fa-circle-notch fa-spin"></i>
+            <p id="spinner-text">Processing...</p>
+        </div>
+    </div>
+
+    <!-- Generic Modal -->
+    <div id="generic-modal" class="modal-backdrop hidden">
+        <div class="modal-box">
+            <h3 id="modal-title">Alert</h3>
+            <p id="modal-desc">Description</p>
+            <div class="modal-actions">
+                <button id="modal-cancel" class="secondary-btn">Cancel</button>
+                <button id="modal-confirm" class="primary-btn">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
+--------------------
+END OF FILE: frontend\index.html
+
+
+START OF FILE: frontend\style.css
+--------------------
+/* =============================================================================
+   1. GLOBAL RESET & VARIABLES
+   ============================================================================= */
+:root {
+    --bg: #000000;
+    --surface: #1a1a1a;
+    --surface-light: #2a2a2a;
+    --border: #333333;
+    --primary: #ffffff;
+    --accent: #4CAF50; /* Green */
+    --accent-dim: rgba(76, 175, 80, 0.1);
+    --danger: #ff4444;
+    --text-muted: #888888;
+}
+
+* {
+    box-sizing: border-box;
+    margin: 0; padding: 0;
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none; /* Disable text selection for App-like feel */
+}
+
+/* LOCK VIEWPORT: The key to "Native App" feel on Web */
+body {
+    position: fixed; /* Prevents whole-page bounce */
+    width: 100%;
+    height: 100dvh; /* Dynamic viewport height */
+    background: var(--bg);
+    overflow: hidden; /* No global scroll */
+    color: var(--primary);
+}
+
+/* Re-enable text selection for inputs so users can edit */
+input, textarea { user-select: text; }
+
+/* Utilities */
+.hidden { display: none !important; }
+.spacer { flex-grow: 1; }
+
+/* =============================================================================
+   2. LAYER 1: CAMERA FEED
+   ============================================================================= */
+#camera-feed {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    z-index: 0;
+}
+
+#capture-canvas { display: none; }
+
+/* =============================================================================
+   2.5. LAYER 1.5: VISUAL EFFECTS (FLASH & ANIMATION)
+   ============================================================================= */
+#flash-overlay {
+    position: fixed;
+    top: 0; left: 0; width: 100%; height: 100%;
+    background: white;
+    z-index: 5; /* Above Camera, Below HUD */
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.1s ease-out;
+}
+
+/* Dynamic class for flying photos */
+.flying-photo {
+    position: fixed;
+    top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: cover;
+    z-index: 6;
+    pointer-events: none;
+    transform-origin: bottom left; /* Shrinks towards bottom left */
+    border-radius: 0;
+    will-change: transform, opacity, border-radius;
+}
+
+/* =============================================================================
+   3. LAYER 2: HUD (HEADS UP DISPLAY)
+   ============================================================================= */
+#app-hud {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    z-index: 10;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom) 20px;
+    background: linear-gradient(180deg, rgba(0,0,0,0.6) 0%, transparent 15%, transparent 85%, rgba(0,0,0,0.8) 100%);
+    pointer-events: none; /* Let clicks pass through to camera */
+}
+
+/* Enable pointer events on interactive children */
+.hud-top, .hud-bottom, button, .control-side, .mode-switcher { pointer-events: auto; }
+
+/* --- Top Bar --- */
+.hud-top {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-top: 10px; height: 60px;
+}
+
+.icon-btn {
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    background: rgba(255,255,255,0.2);
+    border: none; color: white;
+    backdrop-filter: blur(8px);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; cursor: pointer;
+    transition: transform 0.1s;
+}
+.icon-btn:active { transform: scale(0.95); }
+
+/* --- Bottom Controls --- */
+.hud-bottom {
+    display: flex; flex-direction: column; align-items: center; gap: 25px; padding-bottom: 20px;
+}
+
+/* Mode Switcher */
+.mode-switcher {
+    position: relative;
+    background: rgba(0,0,0,0.5);
+    border-radius: 25px;
+    display: flex;
+    width: 160px; height: 40px;
+    border: 1px solid rgba(255,255,255,0.2);
+}
+.mode-text {
+    flex: 1; text-align: center; line-height: 38px;
+    font-size: 13px; font-weight: 600; color: var(--text-muted); z-index: 2;
+    transition: color 0.2s;
+}
+.mode-text.active { color: white; }
+.slider {
+    position: absolute; top: 4px; left: 4px;
+    width: 50%; height: calc(100% - 8px);
+    background: rgba(255,255,255,0.2);
+    border-radius: 20px;
+    transition: transform 0.3s cubic-bezier(0.4, 0.0, 0.2, 1);
+}
+
+/* Shutter Area */
+.shutter-area {
+    display: flex; align-items: center; justify-content: space-between; 
+    width: 100%;
+    position: relative;
+    padding: 0 10px; /* Slight padding from edges */
+}
+
+.control-side {
+    width: 80px; /* Generous touch target */
+    height: 60px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px;
+    cursor: pointer; opacity: 0.9; 
+    transition: opacity 0.2s, transform 0.1s;
+}
+.control-side:active { opacity: 0.6; transform: scale(0.95); }
+.control-side.active { opacity: 1; }
+/* The dot for the "Bulk Toggle" state */
+.control-side.active .dot { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+
+.control-side.disabled {
+    opacity: 0.3;
+    pointer-events: none;
+    filter: grayscale(100%);
+}
+
+.label { font-size: 12px; font-weight: 600; text-align: center; }
+.dot { width: 6px; height: 6px; background: #666; border-radius: 50%; transition: background 0.3s; margin-top: 5px; }
+
+/* Icons inside control-side */
+#bulk-icon-area, #submit-icon-area {
+    display: flex; flex-direction: column; align-items: center;
+    width: 100%;
+}
+
+/* Shutter Button */
+#shutter-btn {
+    width: 76px; height: 76px;
+    border-radius: 50%;
+    border: 4px solid white;
+    background: transparent;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0; /* Don't shrink */
+}
+#shutter-btn::after {
+    content: ''; position: absolute;
+    top: 4px; left: 4px; right: 4px; bottom: 4px;
+    background: white; border-radius: 50%;
+    transition: transform 0.1s;
+    z-index: 1;
+}
+#shutter-btn:active::after { transform: scale(0.9); }
+
+/* Counter Badge INSIDE Shutter */
+#counter-badge {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    color: #000; /* Black text on white shutter */
+    font-size: 26px;
+    font-weight: 800;
+    z-index: 10;
+    pointer-events: none; /* Let clicks pass to button */
+}
+
+/* =============================================================================
+   4. LAYER 3: OVERLAYS (MODALS/PAGES)
+   ============================================================================= */
+.overlay {
+    position: fixed; top: 0; left: 0;
+    width: 100%; height: 100%;
+    background: #111;
+    z-index: 100;
+    display: flex; flex-direction: column;
+    transform: translateY(100%);
+    transition: transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.overlay.visible { transform: translateY(0); }
+
+/* --- Header --- */
+.overlay-header {
+    flex-shrink: 0; height: 60px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 20px; border-bottom: 1px solid var(--border);
+    background: #111;
+    padding-top: env(safe-area-inset-top);
+    position: relative; 
+    z-index: 20; 
+}
+.overlay-header h2 { font-size: 18px; font-weight: 600; }
+.close-overlay { background: none; border: none; color: white; font-size: 20px; padding: 10px; cursor: pointer; }
+.icon-btn-text { background: none; border: none; color: white; font-size: 16px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+
+/* --- Body (Scrollable) --- */
+.overlay-body {
+    flex: 1;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch; /* iOS Momentum */
+    padding: 20px;
+    background: #111;
+    position: relative;
+}
+.center-content { display: flex; flex-direction: column; justify-content: center; }
+
+/* --- Footer --- */
+.overlay-footer {
+    flex-shrink: 0;
+    padding: 15px 20px;
+    padding-bottom: calc(15px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: #111;
+}
+/* For buttons stuck to bottom inside relative containers */
+.fixed-bottom { position: absolute; bottom: 0; left: 0; width: 100%; z-index: 50; }
+
+/* --- Form Styles --- */
+.auth-box { display: flex; flex-direction: column; gap: 15px; }
+.form-group { margin-bottom: 15px; }
+.form-group label { display: block; font-size: 11px; text-transform: uppercase; color: var(--text-muted); margin-bottom: 5px; }
+
+input, textarea {
+    width: 100%; background: var(--surface); border: 1px solid var(--border);
+    color: white; padding: 12px; border-radius: 8px; font-size: 16px;
+    resize: none; transition: border 0.2s;
+}
+input:focus, textarea:focus { border-color: var(--accent); outline: none; }
+
+/* Buttons */
+.primary-btn {
+    width: 100%; padding: 14px; background: white; color: black;
+    border: none; border-radius: 8px; font-weight: bold; font-size: 16px;
+    cursor: pointer;
+}
+.primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.secondary-btn { 
+    background: var(--surface); color: white; padding: 10px; 
+    border-radius: 8px; border: none; cursor: pointer; width: 100%;
+}
+
+.save-btn { background: var(--accent); color: white; }
+
+.link-text { text-align: center; color: var(--text-muted); font-size: 14px; margin-top: 10px; text-decoration: underline; cursor: pointer; }
+.error-text { color: var(--danger); font-size: 13px; text-align: center; min-height: 18px; }
+
+/* --- AUTH: Google Button & Divider --- */
+.google-btn {
+    width: 100%; padding: 12px;
+    background: white; color: #333;
+    border: 1px solid #ddd; border-radius: 8px;
+    font-weight: 600; font-size: 16px;
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin-bottom: 10px; cursor: pointer;
+}
+.google-btn:active { background: #f1f1f1; }
+
+.divider {
+    display: flex; align-items: center; text-align: center;
+    margin: 15px 0; color: #555; font-size: 12px;
+}
+.divider::before, .divider::after { content: ''; flex: 1; border-bottom: 1px solid #333; }
+.divider span { padding: 0 10px; }
+
+/* --- DASHBOARD: User Identity Section --- */
+.user-identity-section {
+    display: flex; align-items: center; gap: 15px;
+    padding: 25px 20px;
+    background: #151515;
+    border-bottom: 1px solid var(--border);
+}
+
+.user-avatar {
+    width: 48px; height: 48px;
+    background: var(--surface);
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--text-muted); font-size: 20px;
+    border: 1px solid var(--border);
+}
+
+.user-details { display: flex; flex-direction: column; justify-content: center; }
+.user-details .label { font-size: 11px; text-transform: uppercase; color: #666; margin-bottom: 4px; font-weight: 600; }
+.user-details h3 { font-size: 16px; color: white; font-weight: 500; word-break: break-all; }
+
+/* --- DASHBOARD: Menu --- */
+.menu-list { display: flex; flex-direction: column; }
+.menu-item {
+    background: none; border: none; border-bottom: 1px solid var(--border);
+    color: white; padding: 20px; text-align: left; font-size: 17px;
+    display: flex; align-items: center; gap: 15px; cursor: pointer;
+}
+.menu-item i { width: 25px; text-align: center; color: var(--text-muted); }
+.menu-item.destructive { color: var(--danger); }
+.menu-item.destructive i { color: var(--danger); }
+
+/* =============================================================================
+   5. EMAIL SETTINGS UI
+   ============================================================================= */
+
+/* Toggle Switch */
+.toggle-container { display: flex; align-items: center; }
+.switch { position: relative; display: inline-block; width: 44px; height: 24px; touch-action: manipulation; z-index: 10;}
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #333; transition: .4s; border-radius: 24px; }
+.slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%; }
+input:checked + .slider { background-color: var(--accent); }
+input:checked + .slider:before { transform: translateX(20px); }
+
+/* Template List */
+.settings-intro { padding: 20px; color: var(--text-muted); font-size: 14px; text-align: center; }
+
+.template-card {
+    background: var(--surface);
+    margin: 10px 0;
+    padding: 15px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    position: relative;
+    cursor: pointer;
+    transition: background 0.2s;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: all 0.2s;
+}
+.template-card:active { background: var(--surface-light); }
+
+.template-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+}
+
+.template-header h4 {
+    flex: 1;
+    font-size: 16px;
+    color: white;
+    font-weight: 600;
+}
+
+.status-indicator {
+    font-size: 11px;
+    font-weight: bold;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: #333;
+    color: #888;
+}
+
+.template-card.active .status-indicator {
+    background: var(--accent);
+    color: white;
+}
+
+.template-actions {
+    display: none; /* Hidden by default */
+    flex-direction: row;
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(255,255,255,0.1);
+}
+
+/* Show actions when class is added via JS click */
+.template-card.expanded .template-actions {
+    display: flex;
+}
+
+.action-btn {
+    flex: 1;
+    padding: 8px;
+    border: 1px solid #444;
+    background: transparent;
+    color: white;
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.btn-activate { background: rgba(255,255,255,0.1); }
+.template-card.active .btn-activate { border-color: var(--accent); color: var(--accent); }
+
+/* Active State for Template */
+.template-card.active { border-color: var(--accent); background: var(--accent-dim); }
+.template-card h4 { font-size: 16px; margin-bottom: 5px; color: white; font-weight: 600; }
+.template-card p { font-size: 13px; color: var(--text-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-right: 20px;}
+.check-icon { position: absolute; top: 15px; right: 15px; color: var(--accent); display: none; }
+.template-card.active .check-icon { display: block; }
+
+/* =============================================================================
+   6. LAYER 4: MODALS & SPINNERS
+   ============================================================================= */
+.modal-backdrop {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    background: rgba(0,0,0,0.8); z-index: 200;
+    display: flex; align-items: center; justify-content: center;
+}
+
+.modal-box {
+    background: var(--surface); width: 80%; max-width: 320px;
+    padding: 24px; border-radius: 12px; text-align: center;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+}
+
+.modal-actions { display: flex; gap: 10px; margin-top: 20px; }
+.modal-actions button { flex: 1; }
+
+.spinner-box { text-align: center; color: var(--accent); }
+.spinner-box i { font-size: 40px; margin-bottom: 15px; }
+--------------------
+END OF FILE: frontend\style.css
+
+
+START OF FILE: services\ocr\commented Dockerfile
+--------------------
+# ==============================================================================
+# MODULE: Base Image Selection
+# PURPOSE: Defines the operating system and Python version.
+# DETAILS:
+#   - We use 'python:3.10-slim-bullseye' (Debian 11).
+#   - 'Slim' reduces image size by removing unnecessary tools.
+#   - 'Bullseye' is chosen over 'Alpine' for better binary compatibility with 
+#     machine learning libraries (like PaddlePaddle/OpenCV) which often utilize 
+#     C extensions that can break on Alpine Linux.
+# ==============================================================================
+FROM python:3.10-slim-bullseye
+
+# ==============================================================================
+# MODULE: Working Directory
+# PURPOSE: Sets the working directory inside the container.
+# DETAILS: All subsequent commands (COPY, RUN, CMD) will be executed relative 
+# to this path '/app'.
+# ==============================================================================
+WORKDIR /app
+
+# ==============================================================================
+# MODULE: Environment Configuration
+# PURPOSE: Sets global environment variables to tune runtime behavior.
+# DETAILS:
+#   - Threading Config: Machine Learning libraries (like Paddle/PyTorch) often 
+#     try to spawn multiple threads for matrix operations. In a containerized 
+#     environment, this can cause segmentation faults or CPU contention. 
+#     Setting OMP/MKL threads to 1 forces single-threaded execution for 
+#     stability.
+#   - Application Config: Enables the Angle Classification feature in PaddleOCR.
+# ==============================================================================
+ENV OMP_NUM_THREADS=1
+ENV MKL_NUM_THREADS=1
+ENV PADDLEOCR_USE_ANGLE_CLS=true
+
+# ==============================================================================
+# MODULE: System Dependencies
+# PURPOSE: Installs non-Python libraries required by the OS to run ML tools.
+# DETAILS:
+#   - libgl1-mesa-glx: Required by OpenCV (cv2) for image processing operations.
+#   - libglib2.0-0: Core library required by many Python extensions.
+#   - libgomp1: The GNU OpenMP library, required for parallel processing 
+#     support (even if we restricted threads above, the shared library must exist).
+#   - rm -rf ...: Cleans up the apt cache to keep the final image size small.
+# ==============================================================================
+RUN apt-get update && \
+    apt-get install -y libgl1-mesa-glx libglib2.0-0 libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+
+# ==============================================================================
+# MODULE: Python Dependencies
+# PURPOSE: Installs the Python libraries defined in requirements.txt.
+# DETAILS:
+#   - '--no-cache-dir' is used to prevent pip from caching the downloaded 
+#     packages, which saves space in the Docker image.
+# ==============================================================================
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# ==============================================================================
+# MODULE: Application Source Code
+# PURPOSE: Moves the actual application logic into the container.
+# ==============================================================================
+COPY main.py .
+
+# ==============================================================================
+# MODULE: Container Entry Point
+# PURPOSE: Defines the command that runs when the container starts.
+# DETAILS:
+#   - Uses 'uvicorn' as the ASGI web server.
+#   - 'main:app' refers to the file 'main.py' and the FastAPI/app object 'app'.
+#   - Host '0.0.0.0' exposes the server to outside the Docker container.
+#   - NOTE: Model downloads happen at runtime (lazy loading) rather than 
+#     build time to keep the build process fast.
+# ==============================================================================
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+--------------------
+END OF FILE: services\ocr\commented Dockerfile
+
+
+START OF FILE: services\ocr\Dockerfile
+--------------------
+# Use Bullseye (Debian 11) for maximum binary compatibility
+FROM python:3.10-slim-bullseye
+
+WORKDIR /app
+
+# 1. Set Environment Variables to prevent Segfaults
+# This restricts OpenMP/MKL to a single thread, stabilizing CPU inference
+ENV OMP_NUM_THREADS=1
+ENV MKL_NUM_THREADS=1
+# Fixes potential rotation classification crashes
+ENV PADDLEOCR_USE_ANGLE_CLS=true
+
+# 2. Install system dependencies
+# libgomp1 is required for the threading support
+# libgl1-mesa-glx and libglib2.0-0 are for OpenCV
+RUN apt-get update && apt-get install -y \
+    libgl1-mesa-glx \
+    libglib2.0-0 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3. Install Python deps
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# 4. Copy Code
+COPY main.py .
+
+# NOTE: The model will download automatically when the container starts.
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+--------------------
+END OF FILE: services\ocr\Dockerfile
+
+
+START OF FILE: services\ocr\main.py
+--------------------
+from fastapi import FastAPI, UploadFile, File
+from paddleocr import PaddleOCR
+import numpy as np
+import cv2
+import io
+from PIL import Image
+import json
+import logging
+
+# Initialize FastAPI
+app = FastAPI(title="Standard OCR Service")
+
+# --- INITIALIZATION ---
+print("⏳ Loading OCR Model... (This may take ~30s to download on first run)")
+
+# Initialize Global OCR Engine
+# enable_mkldnn=True provides CPU acceleration. 
+# Because we set OMP_NUM_THREADS=1 in Dockerfile, this is safe.
+ocr_engine = PaddleOCR(
+    use_angle_cls=True, 
+    lang='en', 
+    use_gpu=False,
+    show_log=False, # We will handle logging manually
+    enable_mkldnn=True 
+)
+
+print("✅ OCR Model Loaded and Ready.")
+
+@app.get("/health")
+def health():
+    return {"status": "ocr_ready"}
+
+@app.post("/extract")
+async def extract_text(file: UploadFile = File(...)):
+    print(f"\n[{file.filename}] Processing...")
+    
+    # 1. Read and Convert Image
+    contents = await file.read()
+    image = Image.open(io.BytesIO(contents)).convert("RGB")
+    img_np = np.array(image)
+    # RGB to BGR for OpenCV/Paddle
+    img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+
+    # 2. Run Inference
+    # cls=True enables angle classification (for rotated cards)
+    result = ocr_engine.ocr(img_np, cls=True)
+
+    extracted_data = []
+    full_text = ""
+    
+    # 3. Parse Results
+    # Structure: [ [ [ [x,y],..], ("text", conf) ], ... ]
+    if result and result[0]:
+        print(f"[{file.filename}] Raw Lines Detected:")
+        print("-" * 40)
+        
+        for line in result[0]:
+            coords = line[0]
+            text = line[1][0]
+            confidence = line[1][1]
+            
+            # Log specific line to console
+            print(f"  -> ({confidence:.2f}) {text}")
+            
+            extracted_data.append({
+                "text": text, 
+                "conf": round(confidence, 4),
+                "box": coords
+            })
+            full_text += text + " "
+            
+        print("-" * 40)
+    else:
+        print(f"[{file.filename}] No text detected.")
+
+    # 4. Construct Response
+    response_payload = {
+        "full_text": full_text.strip(),
+        "details": extracted_data
+    }
+    
+    # 5. Full JSON Output Logging (As requested)
+    # This prints the final JSON sent to the backend
+    print(f"[{file.filename}] Full Output JSON:")
+    print(json.dumps(response_payload, indent=2))
+    print("=" * 60 + "\n")
+
+    return response_payload
+--------------------
+END OF FILE: services\ocr\main.py
+
+
+START OF FILE: services\ocr\requirements.txt
+--------------------
+fastapi
+uvicorn
+python-multipart
+# Stable CPU versions
+paddlepaddle==2.6.2
+paddleocr==2.7.3
+# Numpy compatibility fix
+numpy<2.0.0
+# Headless OpenCV (Crucial for Docker)
+opencv-python-headless
+Pillow
+--------------------
+END OF FILE: services\ocr\requirements.txt
+

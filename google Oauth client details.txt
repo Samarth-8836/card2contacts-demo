@@ -1,0 +1,3 @@
+ClientID - 437287797812-nd6mj2jsenlj5bar5nnooqitu13evvd0.apps.googleusercontent.com
+ClientName - Web client
+ClientSecret - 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
