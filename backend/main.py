@@ -3059,4 +3059,16 @@ def get_all_users(
         "users": all_users
     }
 
+# ==========================================
+# HEALTH CHECK ENDPOINT
+# ==========================================
+@app.get("/health")
+async def health_check():
+    """Health check endpoint for monitoring and Docker health checks"""
+    return {
+        "status": "healthy",
+        "service": "digicard-enterprise",
+        "timestamp": datetime.utcnow().isoformat()
+    }
+
 app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")

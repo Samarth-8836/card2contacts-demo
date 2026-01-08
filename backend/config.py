@@ -14,8 +14,8 @@ class Settings(BaseSettings):
     # DEPLOYMENT & ENVIRONMENT
     # ==========================================
     ENVIRONMENT: str = "development"  # Options: "development", "staging", "production"
-    FRONTEND_URL: str = "https://192.168.29.234.sslip.io:8000"  # Change for production
-    BACKEND_URL: str = "https://192.168.29.234.sslip.io:8000"   # Change for production
+    FRONTEND_URL: str = "https://app.card2contacts.com"  # Production domain
+    BACKEND_URL: str = "https://app.card2contacts.com"   # Production domain
 
     # CORS Origins - restrict in production for security
     ALLOWED_ORIGINS: str = "*"  # In production, use: "https://yourdomain.com,https://www.yourdomain.com"
@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     # ==========================================
     GOOGLE_CLIENT_ID: str
     GOOGLE_CLIENT_SECRET: str
-    REDIRECT_URI: str = "https://192.168.29.234.sslip.io:8000/api/auth/google/callback"  # Change for production
+    REDIRECT_URI: str = "https://app.card2contacts.com/api/auth/google/callback"  # Production domain
 
     # ==========================================
     # AI/LLM CONFIGURATION - SINGLE PLACE TO CHANGE AI PROVIDER

@@ -1,0 +1,85 @@
+# Git files
+.git
+.gitignore
+.gitattributes
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.claude/
+
+# Documentation
+*.md
+!README.md
+
+# Test files
+tests/
+test/
+*.test.js
+*.spec.js
+
+# Logs
+logs/
+*.log
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+aggregated_filecontents.txt
+aggregator.py
+
+# Docker files (don't need these inside the container)
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Services directory (old OCR service - not needed)
+services/
+
+# Images for testing
+*.jpg
+*.jpeg
+*.png
+!frontend/*.png
+!frontend/images/
+
+# Google OAuth details
+google*.txt

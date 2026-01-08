@@ -21,7 +21,7 @@ const CONFIG = {
     API_BASE_URL: '',  // Change to 'https://your-production-backend-url.com' for production
 
     // Frontend URL (for redirects, share links, etc.)
-    FRONTEND_URL: 'https://192.168.29.234.sslip.io:8000',  // Change to your production domain
+    FRONTEND_URL: 'https://app.card2contacts.com',  // Production domain
 
     // ==========================================
     // GOOGLE OAUTH

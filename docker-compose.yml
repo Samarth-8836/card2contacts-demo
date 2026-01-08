@@ -1,23 +1,74 @@
 version: '3.8'
 
 services:
-  # 1. Database
+  # ==============================================================================
+  # 1. DATABASE SERVICE
+  # ==============================================================================
   db:
     image: postgres:15
-    container_name: scanner_db
-    restart: always
+    container_name: digicard_db
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: securepassword
-      POSTGRES_DB: scanner_prod
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-securepassword}
+      POSTGRES_DB: ${POSTGRES_DB:-scanner_prod}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - digicard_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
-  # OCR Service removed - now using Mistral OCR 3 API (external service)
-  # See backend/config.py and .env for OCR provider configuration
+  # ==============================================================================
+  # 2. BACKEND + FRONTEND SERVICE
+  # ==============================================================================
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: digicard_backend
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      # Override DATABASE_URL to use the docker network
+      DATABASE_URL: postgresql://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-securepassword}@db:5432/${POSTGRES_DB:-scanner_prod}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      # Mount .env file for runtime config changes (optional)
+      - ./.env:/app/.env:ro
+      # Mount logs directory to persist logs
+      - ./logs:/app/logs
+      # Mount certs directory if you need to update certificates
+      - ./certs:/app/certs:ro
+    networks:
+      - digicard_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
+# ==============================================================================
+# NETWORKS
+# ==============================================================================
+networks:
+  digicard_network:
+    driver: bridge
+
+# ==============================================================================
+# VOLUMES
+# ==============================================================================
 volumes:
   postgres_data:
-  # Removed ollama_data volume
+    driver: local
