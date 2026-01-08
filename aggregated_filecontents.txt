@@ -1,7 +1,8 @@
 ==================================================
 PROJECT STRUCTURE
 ==================================================
-DigiCard/
+DigiCard-Enterprise/
+├─ .gitattributes
 ├─ canva-blue-modern-business-card-PSng3mW2xTM.jpg
 ├─ docker-compose.yml
 ├─ google Oauth client details.txt
@@ -29,6 +30,16 @@ DigiCard/
 ==================================================
 FILE CONTENTS
 ==================================================
+
+START OF FILE: .gitattributes
+--------------------
+*.pem binary
+*.crt binary
+*.key binary
+
+--------------------
+END OF FILE: .gitattributes
+
 
 START OF FILE: canva-blue-modern-business-card-PSng3mW2xTM.jpg
 [Binary or Non-text file excluded]
